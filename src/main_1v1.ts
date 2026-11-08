@@ -45,6 +45,36 @@ let unstuckUntil = 0;
 let unstuckTargetX = 0;
 let unstuckTargetY = 0;
 
+// Pure Cooldown Tracking (Independen dari Target/Jarak di Flash)
+const SKILL_COOLDOWNS: Record<number, number> = {
+  1: 2000,   // S1 Decisive Strike (2.0s)
+  2: 10000,  // S2 Imbalancing Strike (10.0s)
+  3: 12000,  // S3 Prepared Strike (12.0s)
+  4: 10000,  // S4 On Guard (10.0s)
+};
+const GCD_MS = 1500;
+
+const lastSkillUseTs: Record<number, number> = {
+  1: 0,
+  2: 0,
+  3: 0,
+  4: 0,
+};
+let lastGcdTs = 0;
+
+function isSkillCooldownReady(skillIndex: number, now: number): boolean {
+  try {
+    const actions = bot.flash.get<any[] | null>("world.actions.active");
+    if (Array.isArray(actions) && actions[skillIndex] && typeof actions[skillIndex].isOK === "boolean") {
+      return actions[skillIndex].isOK;
+    }
+  } catch (_) {}
+
+  const cd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
+  const lastUsed = lastSkillUseTs[skillIndex] ?? 0;
+  return now - lastUsed >= cd && now - lastGcdTs >= GCD_MS;
+}
+
 function getCurrentTargetPlayerName(): string | null {
   if (!bot.player.hasTarget) return null;
   const rawTargetName =
@@ -215,15 +245,23 @@ function executeDecision(
       break;
     case "USE_SKILL_1":
       bot.skills.useSkill(1);
+      lastSkillUseTs[1] = now;
+      lastGcdTs = now;
       break;
     case "USE_SKILL_2":
       bot.skills.useSkill(2);
+      lastSkillUseTs[2] = now;
+      lastGcdTs = now;
       break;
     case "USE_SKILL_3":
       bot.skills.useSkill(3);
+      lastSkillUseTs[3] = now;
+      lastGcdTs = now;
       break;
     case "USE_SKILL_4":
       bot.skills.useSkill(4);
+      lastSkillUseTs[4] = now;
+      lastGcdTs = now;
       break;
   }
 
@@ -429,12 +467,12 @@ export default async function main(): Promise<void> {
         isResting = false;
       }
 
-      // E. Status Kesiapan Skill [S1..S4]
+      // E. Status Kesiapan Skill Murni [S1..S4] (Independen dari Target/Range)
       const skillsReady = [
-        bot.skills.canUseSkill(1) ? 1.0 : 0.0,
-        bot.skills.canUseSkill(2) ? 1.0 : 0.0,
-        bot.skills.canUseSkill(3) ? 1.0 : 0.0,
-        bot.skills.canUseSkill(4) ? 1.0 : 0.0,
+        isSkillCooldownReady(1, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(2, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(3, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(4, now) ? 1.0 : 0.0,
       ];
 
       // F. Pure RL Forward Inference
