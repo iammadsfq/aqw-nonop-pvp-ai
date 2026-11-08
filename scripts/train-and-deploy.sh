@@ -198,6 +198,15 @@ train_lines = pathlib.Path("sim/train_kaggle_bundle.py").read_text().splitlines(
 train_start = next(i for i, l in enumerate(train_lines) if "1. NEURAL NETWORK ARCHITECTURE" in l) - 1
 train_src = "\n".join(train_lines[train_start:])
 
+import base64
+
+warmstart_pt = pathlib.Path("sim/weights/imitation_warrior_base.pt")
+if warmstart_pt.exists():
+    warmstart_b64 = base64.b64encode(warmstart_pt.read_bytes()).decode("ascii")
+    print(f"[✓] Embedded base imitation weights ({len(warmstart_b64):,} chars base64)")
+else:
+    warmstart_b64 = ""
+
 bundle = f'''#!/usr/bin/env python3
 """
 AUTO-GENERATED SELF-CONTAINED KAGGLE BUNDLE
@@ -209,6 +218,8 @@ Dibuat otomatis oleh scripts/train-and-deploy.sh dari:
 """
 from __future__ import annotations
 
+import base64
+import io
 import math
 import os
 import random
@@ -224,6 +235,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
+
+BASE_WEIGHTS_B64 = """{warmstart_b64}"""
 
 # Injected CLI Parameters dari scripts/train-and-deploy.sh
 os.environ.setdefault("BB_MATCHES", "{matches}")

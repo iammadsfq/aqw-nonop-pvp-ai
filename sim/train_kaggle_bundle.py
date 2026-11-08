@@ -14,6 +14,8 @@ Mendukung:
 
 from __future__ import annotations
 
+import base64
+import io
 import math
 import os
 import sys
@@ -431,6 +433,32 @@ def train():
         for i in range(NUM_ENVS)
     ]
     policy = EntityCompoundActorCritic(hidden_dim=HIDDEN).to(DEVICE)
+
+    # Warm-start dari Imitation Learning weights jika tersedia
+    loaded_warmstart = False
+    if "BASE_WEIGHTS_B64" in globals() and globals()["BASE_WEIGHTS_B64"].strip():
+        try:
+            w_bytes = base64.b64decode(globals()["BASE_WEIGHTS_B64"].strip())
+            ckpt = torch.load(io.BytesIO(w_bytes), map_location=DEVICE, weights_only=False)
+            sd = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
+            policy.load_state_dict(sd)
+            print(f"[✓] Warm-start initialized from embedded imitation weights ({len(w_bytes):,} bytes).")
+            loaded_warmstart = True
+        except Exception as e:
+            print(f"[!] Warning: Gagal memuat embedded warm-start weights: {e}")
+    elif Path("sim/weights/imitation_warrior_base.pt").exists():
+        try:
+            ckpt = torch.load("sim/weights/imitation_warrior_base.pt", map_location=DEVICE, weights_only=False)
+            sd = ckpt["model_state_dict"] if "model_state_dict" in ckpt else ckpt
+            policy.load_state_dict(sd)
+            print(f"[✓] Warm-start initialized from file: sim/weights/imitation_warrior_base.pt")
+            loaded_warmstart = True
+        except Exception as e:
+            print(f"[!] Warning: Gagal memuat local warm-start weights: {e}")
+
+    if not loaded_warmstart:
+        print("[i] Training initialized from scratch (random weights).")
+
     optimizer = optim.Adam(policy.parameters(), lr=LR, eps=1e-5)
 
     obs_buf = torch.zeros((ROLLOUT_STEPS, NUM_STREAMS, 30), device=DEVICE)
