@@ -22,6 +22,7 @@ try:
         WALK_BOUNDS,
         ROOM_DOORS,
         SAFEZONE_SPAWN,
+        SPAWN_COORDS,
         BLUDRUT_NPCS,
         DoorTrigger,
     )
@@ -35,6 +36,7 @@ except ModuleNotFoundError:
             WALK_BOUNDS,
             ROOM_DOORS,
             SAFEZONE_SPAWN,
+            SPAWN_COORDS,
             BLUDRUT_NPCS,
             DoorTrigger,
         )
