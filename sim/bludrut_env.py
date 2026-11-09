@@ -247,7 +247,7 @@ class Entity:
         self.sprint_rem = 0.0
         self.is_resting = False
 
-    def tick_status(self, dt: float, is_regen_tick: bool) -> None:
+    def tick_status(self, dt: float, is_regen_tick: bool, arena_colosseum: bool = False) -> None:
         if not self.is_alive:
             self.sprint_rem = 0.0
             self.respawn_timer = max(0.0, self.respawn_timer - dt)
@@ -263,14 +263,19 @@ class Entity:
                 self.in_combat = False
                 self.active_auras.clear()
                 self.can_enter_sz = False
-                self.touched_mid = False
+                self.touched_mid = True if arena_colosseum else False
                 self.illegal_sz_entered = False
                 self.sprint_rem = 0.0
                 self.is_resting = False
-                sz_cell = "Enter0" if self.team == 0 else "Enter1"
-                self.cell = sz_cell
-                self.x = SAFEZONE_SPAWN[sz_cell]["x"]
-                self.y = SAFEZONE_SPAWN[sz_cell]["y"]
+                if arena_colosseum:
+                    self.cell = "Crosslower"
+                    self.x = 400.0 if self.team == 0 else 550.0
+                    self.y = 350.0
+                else:
+                    sz_cell = "Enter0" if self.team == 0 else "Enter1"
+                    self.cell = sz_cell
+                    self.x = SAFEZONE_SPAWN[sz_cell]["x"]
+                    self.y = SAFEZONE_SPAWN[sz_cell]["y"]
             return
 
         self.gcd_rem = max(0.0, self.gcd_rem - dt)
@@ -349,12 +354,17 @@ class BludrutBrawlEnv:
         seed: Optional[int] = None,
         target_kills: int = 10,
         max_match_time: float = DEFAULT_MAX_MATCH_TIME,
+        arena_colosseum: bool = False,
     ):
         self.rng = random.Random(seed)
         self.match_time = 0.0
         self.regen_timer = 0.0
         self.target_kills = target_kills
-        self.max_match_time = max_match_time
+        self.arena_colosseum = arena_colosseum
+        if arena_colosseum and max_match_time == DEFAULT_MAX_MATCH_TIME:
+            self.max_match_time = 300.0  # Cap 5 menit untuk duel cepat Colosseum
+        else:
+            self.max_match_time = max_match_time
         self.p0_kills = 0
         self.p1_kills = 0
         self.p0_deaths = 0
@@ -425,8 +435,14 @@ class BludrutBrawlEnv:
         self.p0_deaths = 0
         self.p1_deaths = 0
         self.engaged_pvp = False
-        self.p0.reset("Enter0", SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"])
-        self.p1.reset("Enter1", SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
+        if self.arena_colosseum:
+            self.p0.reset("Crosslower", 400.0, 350.0)
+            self.p1.reset("Crosslower", 550.0, 350.0)
+            self.p0.touched_mid = True
+            self.p1.touched_mid = True
+        else:
+            self.p0.reset("Enter0", SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"])
+            self.p1.reset("Enter1", SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
         self._init_npcs()
         return self._get_obs(self.p0, self.p1), self._get_obs(self.p1, self.p0)
 
@@ -524,8 +540,8 @@ class BludrutBrawlEnv:
         }
 
         # 1. Update Domain Model Status (termasuk respawn timer countdown)
-        self.p0.tick_status(self.DT, is_regen_tick)
-        self.p1.tick_status(self.DT, is_regen_tick)
+        self.p0.tick_status(self.DT, is_regen_tick, self.arena_colosseum)
+        self.p1.tick_status(self.DT, is_regen_tick, self.arena_colosseum)
         for npc in self.npcs.values():
             npc.tick_status(self.DT, is_regen_tick)
 
@@ -816,8 +832,8 @@ class BludrutBrawlEnv:
         next_x = ent.x + (dx / dist) * step_dist
         next_y = ent.y + (dy / dist) * step_dist
 
-        # Door Crossing Check
-        doors = ROOM_DOORS.get(ent.cell, [])
+        # Door Crossing Check (Dinonaktifkan pada Colosseum Mode)
+        doors = [] if self.arena_colosseum else ROOM_DOORS.get(ent.cell, [])
         for door in doors:
             # Cegah masuk safezone milik tim lawan
             if door.target_cell == "Enter0" and ent.team != 0:

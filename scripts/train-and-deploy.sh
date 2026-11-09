@@ -56,6 +56,7 @@ ENT_COEF="0.01"
 SEED=0
 OUTPUT_NAME="out_v1"
 RUN_LOCAL=0
+COLOSSEUM=0
 
 usage() {
   sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -64,6 +65,8 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --colosseum)
+      COLOSSEUM=1; shift 1 ;;
     --matches)
       MATCHES="$2"; shift 2 ;;
     --kills)
@@ -110,8 +113,13 @@ fi
 OUTPUT_DIR="sim/weights/$OUTPUT_NAME"
 mkdir -p "$OUTPUT_DIR"
 
+if [ "$COLOSSEUM" -eq 1 ] && [ "$MAX_TIME" = "1200.0" ]; then
+  MAX_TIME="300.0"
+fi
+
 echo "======================================================"
 echo "⚙️  Konfigurasi Training Bludrut Brawl PPO:"
+echo "   - Mode           : $([ "$COLOSSEUM" -eq 1 ] && echo "STAGE 1: COLOSSEUM (MID DUEL, NO DOORS)" || echo "FULL BLUDRUT MAP")"
 echo "   - Target Matches : $MATCHES matches"
 echo "   - Target Kills   : First to $KILLS kills / match"
 echo "   - Max Match Time : ${MAX_TIME}s"
@@ -160,7 +168,7 @@ else
   "$PYTHON_BIN" - \
     "$STAGE_DIR/train_kaggle_bundle.py" \
     "$MATCHES" "$KILLS" "$MAX_TIME" "$UPDATES" "$ENVS" \
-    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" << 'PYEOF'
+    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" "$COLOSSEUM" << 'PYEOF'
 import pathlib
 import sys
 
@@ -177,6 +185,7 @@ import sys
     gamma,
     ent_coef,
     seed,
+    colosseum,
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -250,6 +259,7 @@ os.environ.setdefault("BB_LR", "{lr}")
 os.environ.setdefault("BB_GAMMA", "{gamma}")
 os.environ.setdefault("BB_ENT_COEF", "{ent_coef}")
 os.environ.setdefault("BB_SEED", "{seed}")
+os.environ.setdefault("BB_COLOSSEUM", "{colosseum}")
 
 CUR_DIR = Path(__file__).resolve().parent
 
