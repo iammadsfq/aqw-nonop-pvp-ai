@@ -458,8 +458,11 @@ def train():
 
     if not loaded_warmstart:
         print("[i] Training initialized from scratch (random weights).")
+    else:
+        policy.coord_logstd.requires_grad = False
+        print(f"[✓] Coordinate exploration logstd locked at {policy.coord_logstd.data.tolist()} to preserve navigation precision.")
 
-    optimizer = optim.Adam(policy.parameters(), lr=LR, eps=1e-5)
+    optimizer = optim.Adam(filter(lambda p: p.requires_grad, policy.parameters()), lr=LR, eps=1e-5)
 
     obs_buf = torch.zeros((ROLLOUT_STEPS, NUM_STREAMS, 30), device=DEVICE)
     c_act_buf = torch.zeros((ROLLOUT_STEPS, NUM_STREAMS), dtype=torch.long, device=DEVICE)
