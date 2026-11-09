@@ -79,7 +79,7 @@ export function buildEntityObservation(
     return obs;
   }
 
-  const sameCell: boolean = myCell === opp.cell && opp.alive;
+  const sameCell: boolean = myCell.toLowerCase() === opp.cell.toLowerCase() && opp.alive;
   const oppCellIdx: number = SCREEN_INDICES[opp.cell] ?? 0;
   const oppCellIdxNorm: number = oppCellIdx / 15.0;
 

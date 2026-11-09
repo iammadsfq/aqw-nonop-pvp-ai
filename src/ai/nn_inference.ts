@@ -264,7 +264,7 @@ export function inferBattleWarriorDecision(
 
   // 7. Action Masking - Head 1: Combat
   const combatLogits = new Float32Array(rawCombatLogits);
-  const sameRoom = Boolean(opp && self.cell === opp.cell && opp.alive);
+  const sameRoom = Boolean(opp && self.cell.toLowerCase() === opp.cell.toLowerCase() && opp.alive);
   const inRange = Boolean(sameRoom && Math.abs(self.x - opp!.x) <= 340.0 && Math.abs(self.y - opp!.y) <= 32.0);
   const selfMp = self.mp_norm * 100.0;
 

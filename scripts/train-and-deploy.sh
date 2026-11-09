@@ -57,7 +57,12 @@ SEED=0
 OUTPUT_NAME="out_v1"
 RUN_LOCAL=0
 COLOSSEUM=0
-WARMSTART_FILE="sim/weights/stage1_colosseum_pure/bludrut_ppo_warrior.pt"
+COLOSSEUM_DOORS=0
+STAGE=0
+WARMSTART_FILE="sim/weights/stage1_colosseum_multi_kiter/bludrut_ppo_warrior.pt"
+if [ ! -f "$WARMSTART_FILE" ]; then
+  WARMSTART_FILE="sim/weights/stage1_colosseum_pure/bludrut_ppo_warrior.pt"
+fi
 if [ ! -f "$WARMSTART_FILE" ]; then
   WARMSTART_FILE="sim/weights/imitation_warrior_base.pt"
 fi
@@ -71,6 +76,18 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --colosseum)
       COLOSSEUM=1; shift 1 ;;
+    --colosseum-doors)
+      COLOSSEUM=1; COLOSSEUM_DOORS=1; shift 1 ;;
+    --stage)
+      STAGE="$2"
+      if [ "$STAGE" -eq 1 ]; then
+        COLOSSEUM=1; COLOSSEUM_DOORS=0
+      elif [ "$STAGE" -eq 2 ]; then
+        COLOSSEUM=1; COLOSSEUM_DOORS=1
+      elif [ "$STAGE" -eq 3 ]; then
+        COLOSSEUM=0; COLOSSEUM_DOORS=0
+      fi
+      shift 2 ;;
     --matches)
       MATCHES="$2"; shift 2 ;;
     --kills)
@@ -123,9 +140,17 @@ if [ "$COLOSSEUM" -eq 1 ] && [ "$MAX_TIME" = "1200.0" ]; then
   MAX_TIME="300.0"
 fi
 
+if [ "$COLOSSEUM" -eq 1 ] && [ "$COLOSSEUM_DOORS" -eq 1 ]; then
+  MODE_DESC="STAGE 2: COLOSSEUM (MID DUEL, DOORS ACTIVE)"
+elif [ "$COLOSSEUM" -eq 1 ]; then
+  MODE_DESC="STAGE 1: COLOSSEUM (MID DUEL, NO DOORS)"
+else
+  MODE_DESC="FULL BLUDRUT MAP"
+fi
+
 echo "======================================================"
 echo "⚙️  Konfigurasi Training Bludrut Brawl PPO:"
-echo "   - Mode           : $([ "$COLOSSEUM" -eq 1 ] && echo "STAGE 1: COLOSSEUM (MID DUEL, NO DOORS)" || echo "FULL BLUDRUT MAP")"
+echo "   - Mode           : $MODE_DESC"
 echo "   - Target Matches : $MATCHES matches"
 echo "   - Target Kills   : First to $KILLS kills / match"
 echo "   - Max Match Time : ${MAX_TIME}s"
@@ -141,6 +166,16 @@ echo "======================================================"
 if [ "$RUN_LOCAL" -eq 1 ]; then
   echo ""
   echo "🚀 [1/2] Menjalankan training secara LOKAL..."
+  LOCAL_EXTRA_ARGS=()
+  if [ "$COLOSSEUM" -eq 1 ]; then
+    LOCAL_EXTRA_ARGS+=(--colosseum)
+  fi
+  if [ "$COLOSSEUM_DOORS" -eq 1 ]; then
+    LOCAL_EXTRA_ARGS+=(--colosseum-doors)
+  fi
+  if [ "$STAGE" -gt 0 ]; then
+    LOCAL_EXTRA_ARGS+=(--stage "$STAGE")
+  fi
   "$PYTHON_BIN" sim/train_kaggle_bundle.py \
     --matches "$MATCHES" \
     --kills "$KILLS" \
@@ -152,7 +187,8 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --lr "$LR" \
     --gamma "$GAMMA" \
     --ent-coef "$ENT_COEF" \
-    --seed "$SEED"
+    --seed "$SEED" \
+    "${LOCAL_EXTRA_ARGS[@]}"
   cp -f sim/weights/weights.ts "$OUTPUT_DIR/weights.ts"
   cp -f sim/weights/bludrut_ppo_warrior.pt "$OUTPUT_DIR/bludrut_ppo_warrior.pt"
 else
@@ -174,7 +210,8 @@ else
   "$PYTHON_BIN" - \
     "$STAGE_DIR/train_kaggle_bundle.py" \
     "$MATCHES" "$KILLS" "$MAX_TIME" "$UPDATES" "$ENVS" \
-    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" "$COLOSSEUM" "$WARMSTART_FILE" << 'PYEOF'
+    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" \
+    "$COLOSSEUM" "$COLOSSEUM_DOORS" "$STAGE" "$WARMSTART_FILE" << 'PYEOF'
 import pathlib
 import sys
 
@@ -192,6 +229,8 @@ import sys
     ent_coef,
     seed,
     colosseum,
+    colosseum_doors,
+    stage,
     warmstart_path_str,
 ) = sys.argv[1:]
 
@@ -268,6 +307,8 @@ os.environ.setdefault("BB_GAMMA", "{gamma}")
 os.environ.setdefault("BB_ENT_COEF", "{ent_coef}")
 os.environ.setdefault("BB_SEED", "{seed}")
 os.environ.setdefault("BB_COLOSSEUM", "{colosseum}")
+os.environ.setdefault("BB_COLOSSEUM_DOORS", "{colosseum_doors}")
+os.environ.setdefault("BB_STAGE", "{stage}")
 
 CUR_DIR = Path(__file__).resolve().parent
 

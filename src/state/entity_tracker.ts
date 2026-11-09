@@ -675,8 +675,8 @@ export class EntityTracker {
   public getSameCellOpponent(): TrackedEntity | null {
     const enemies = this.getEnemies();
     if (enemies.length === 0) return null;
-    const myCell = bot.player.cell;
-    return enemies.find((e) => e.cell === myCell && e.alive) ?? null;
+    const myCell = (bot.player.cell || "").toLowerCase();
+    return enemies.find((e) => (e.cell || "").toLowerCase() === myCell && e.alive) ?? null;
   }
 
   /**
@@ -686,9 +686,9 @@ export class EntityTracker {
   public getTargetOpponent(): TrackedEntity | null {
     const enemies = this.getEnemies();
     if (enemies.length === 0) return null;
-    const myCell = bot.player.cell;
+    const myCell = (bot.player.cell || "").toLowerCase();
     return (
-      enemies.find((e) => e.cell === myCell && e.alive) ??
+      enemies.find((e) => (e.cell || "").toLowerCase() === myCell && e.alive) ??
       enemies.find((e) => e.alive) ??
       enemies[0] ??
       null

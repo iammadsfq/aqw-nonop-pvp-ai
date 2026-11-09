@@ -69,6 +69,7 @@ export const SCREEN_NAMES: readonly string[] = [
 export const SCREEN_INDICES: Readonly<Record<string, number>> = Object.freeze(
   SCREEN_NAMES.reduce((acc, name, idx) => {
     acc[name] = idx;
+    acc[name.toLowerCase()] = idx;
     return acc;
   }, {} as Record<string, number>)
 );

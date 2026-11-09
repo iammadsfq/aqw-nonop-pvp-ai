@@ -357,12 +357,14 @@ class BludrutBrawlEnv:
         target_kills: int = 10,
         max_match_time: float = DEFAULT_MAX_MATCH_TIME,
         arena_colosseum: bool = False,
+        colosseum_doors: bool = False,
     ):
         self.rng = random.Random(seed)
         self.match_time = 0.0
         self.regen_timer = 0.0
         self.target_kills = target_kills
         self.arena_colosseum = arena_colosseum
+        self.colosseum_doors = colosseum_doors
         if arena_colosseum and max_match_time == DEFAULT_MAX_MATCH_TIME:
             self.max_match_time = 300.0  # Cap 5 menit untuk duel cepat Colosseum
         else:
@@ -811,8 +813,11 @@ class BludrutBrawlEnv:
         next_x = ent.x + (dx / dist) * step_dist
         next_y = ent.y + (dy / dist) * step_dist
 
-        # Door Crossing Check (Dinonaktifkan pada Colosseum Mode)
-        doors = [] if self.arena_colosseum else ROOM_DOORS.get(ent.cell, [])
+        # Door Crossing Check:
+        # Stage 1: arena_colosseum=True, colosseum_doors=False -> doors dinonaktifkan ([])
+        # Stage 2: arena_colosseum=True, colosseum_doors=True -> doors AKTIF!
+        # Normal/Stage 3: arena_colosseum=False -> doors AKTIF!
+        doors = [] if (self.arena_colosseum and not self.colosseum_doors) else ROOM_DOORS.get(ent.cell, [])
         for door in doors:
             # Cegah masuk safezone milik tim lawan
             if door.target_cell == "Enter0" and ent.team != 0:

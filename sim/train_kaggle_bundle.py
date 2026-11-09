@@ -475,6 +475,9 @@ def select_sparring_opponent_action(
     archetype_idx: int, ent: Entity, opp: Entity, strafe_dir: float = 1.0
 ) -> ActionSpec:
     """Dispatcher lawan tanding berbasis archetype index (0..3)."""
+    if ent.cell != opp.cell:
+        return select_greedy_sparring_action(ent, opp)
+
     if archetype_idx == 0:
         return select_kiter1_action(ent, opp)
     elif archetype_idx == 1:
@@ -533,7 +536,13 @@ def parse_train_args() -> argparse.Namespace:
                         help="Random seed (default: 0)")
     parser.add_argument("--colosseum", action="store_true",
                         default=bool(int(os.environ.get("BB_COLOSSEUM", "0"))),
-                        help="Aktifkan Colosseum Mode (Tahap 1: duel murni tanpa pintu di Mid)")
+                        help="Aktifkan Colosseum Mode (Mid spawn & respawn)")
+    parser.add_argument("--colosseum-doors", action="store_true",
+                        default=bool(int(os.environ.get("BB_COLOSSEUM_DOORS", "0"))),
+                        help="Aktifkan pintu pada Colosseum Mode (Stage 2: Mid duel dengan pintu aktif)")
+    parser.add_argument("--stage", type=int,
+                        default=int(os.environ.get("BB_STAGE", "0")),
+                        help="Curriculum Stage: 1 (Colosseum no doors), 2 (Colosseum doors active), 3 (Full map)")
     args, _ = parser.parse_known_args()
     return args
 
@@ -567,7 +576,8 @@ def train():
     MAX_GRAD_NORM = 0.5
     UPDATE_EPOCHS = 4
     TARGET_KILLS = args.kills
-    COLOSSEUM_MODE = args.colosseum
+    COLOSSEUM_MODE = args.colosseum or (args.stage in (1, 2))
+    COLOSSEUM_DOORS = args.colosseum_doors or (args.stage == 2)
     if COLOSSEUM_MODE and args.max_time == 1200.0:
         MAX_MATCH_TIME = 300.0
     else:
@@ -590,6 +600,7 @@ def train():
             target_kills=TARGET_KILLS,
             max_match_time=MAX_MATCH_TIME,
             arena_colosseum=COLOSSEUM_MODE,
+            colosseum_doors=COLOSSEUM_DOORS,
         )
         for i in range(NUM_ENVS)
     ]
@@ -658,7 +669,12 @@ def train():
     completed_matches = 0
 
     print("======================================================================")
-    mode_str = "STAGE 1: COLOSSEUM MID DUEL (NO DOORS)" if COLOSSEUM_MODE else "FULL MAP DUAL-SIDE & SELF-PLAY"
+    if COLOSSEUM_MODE and not COLOSSEUM_DOORS:
+        mode_str = "STAGE 1: COLOSSEUM MID DUEL (NO DOORS)"
+    elif COLOSSEUM_MODE and COLOSSEUM_DOORS:
+        mode_str = "STAGE 2: COLOSSEUM MID DUEL (DOORS ACTIVE)"
+    else:
+        mode_str = "STAGE 3: FULL BLUDRUT MAP DUAL-SIDE & SELF-PLAY"
     print(f" [{mode_str}] Multi-Head PPO Compound Policy")
     print(f" Device: {DEVICE} | Envs: {NUM_ENVS} (Streams: {NUM_STREAMS}) | Target Kills: {TARGET_KILLS}")
     print(f" Target Matches: {TARGET_MATCHES if TARGET_MATCHES > 0 else 'Unlimited'} | Max Updates: {TOTAL_UPDATES} | Max Time: {MAX_MATCH_TIME}s")
@@ -930,9 +946,10 @@ def train():
                 f"kl: {kl_l / n_mb:.4f} | clipfrac: {clipf / n_mb:.3f}"
             )
             if COLOSSEUM_MODE and len(recent_win) >= 50 and wr >= 0.75:
-                champ_pt = OUT_DIR / "stage1_colosseum_champion.pt"
+                tag = "stage2" if COLOSSEUM_DOORS else "stage1"
+                champ_pt = OUT_DIR / f"{tag}_colosseum_champion.pt"
                 torch.save(policy.state_dict(), champ_pt)
-                print(f"   ★ [STAGE 1 MILESTONE!] WinRate vs Kiters: {wr*100:.1f}% >= 75% | Checkpoint: {champ_pt.name}")
+                print(f"   ★ [{tag.upper()} MILESTONE!] WinRate vs Kiters: {wr*100:.1f}% >= 75% | Checkpoint: {champ_pt.name}")
 
         if update % 20 == 0:
             torch.save(policy.state_dict(), OUT_DIR / "bludrut_ppo_warrior_ckpt.pt")
