@@ -334,6 +334,159 @@ def select_greedy_sparring_action(ent: Entity, opp: Entity) -> ActionSpec:
     return ActionSpec(combat_act, move_type, target_dx, target_dy)
 
 
+def get_combo_2341(ent: Entity, opp: Entity, c_mask: np.ndarray) -> int:
+    """Urutan kombo 2341: Decisive Strike (2) -> Stun (3) -> Prepared Strike (4) -> AA (1)."""
+    if c_mask[2]:
+        return 2
+    elif c_mask[3] and not opp.is_stunned:
+        return 3
+    elif c_mask[4]:
+        return 4
+    elif c_mask[1]:
+        return 1
+    return 0
+
+
+def select_kiter1_action(ent: Entity, opp: Entity) -> ActionSpec:
+    """
+    Kiter 1:
+    Kombo 2341 lalu retreat melawan arah vektor agent.
+    Sama sekali TIDAK menggunakan sprint (move_type = 1 / walk only).
+    """
+    c_mask, m_mask = compute_masks(ent, opp)
+    if not ent.is_alive or ent.is_stunned:
+        return ActionSpec(0, 0, 0.0, 0.0)
+
+    dist_x = opp.x - ent.x
+    dist_y = opp.y - ent.y
+    in_range = abs(dist_x) <= MELEE_RANGE_X and abs(dist_y) <= MELEE_RANGE_Y
+    combat_act = get_combo_2341(ent, opp, c_mask)
+
+    # Combo spent jika Decisive Strike (2) dan Stun (3) cooldown atau dalam GCD
+    combo_spent = (ent.cooldowns[2] > 0.0 and ent.cooldowns[3] > 0.0) or (in_range and combat_act == 0)
+
+    move_type = 1  # WALK ONLY
+    if combo_spent:
+        # Retreat menjauh melawan arah vektor agent
+        away_x = -dist_x
+        away_y = -dist_y
+        scale = max(1.0, math.hypot(away_x, away_y) / MAX_DISP_PX)
+        target_dx = float(away_x / (MAX_DISP_PX * scale))
+        target_dy = float(away_y / (MAX_DISP_PX * scale))
+    else:
+        # Maju mendekati agent
+        scale = max(1.0, math.hypot(dist_x, dist_y) / MAX_DISP_PX)
+        target_dx = float(dist_x / (MAX_DISP_PX * scale))
+        target_dy = float(dist_y / (MAX_DISP_PX * scale))
+
+    return ActionSpec(combat_act, move_type, target_dx, target_dy)
+
+
+def select_kiter2_action(ent: Entity, opp: Entity) -> ActionSpec:
+    """
+    Kiter 2:
+    Mirip kiter1, tetapi hanya retreat jika On Guard habis/cooldown.
+    Selama On Guard aktif/ready, maju dan bertarung di melee range (walk only).
+    """
+    c_mask, m_mask = compute_masks(ent, opp)
+    if not ent.is_alive or ent.is_stunned:
+        return ActionSpec(0, 0, 0.0, 0.0)
+
+    dist_x = opp.x - ent.x
+    dist_y = opp.y - ent.y
+    in_range = abs(dist_x) <= MELEE_RANGE_X and abs(dist_y) <= MELEE_RANGE_Y
+
+    combat_act = 5 if c_mask[5] else get_combo_2341(ent, opp, c_mask)
+    on_guard_active = "On Guard" in ent.active_auras
+    on_guard_ready = ent.cooldowns[5] <= 0.0 and ent.mp >= 30.0
+
+    move_type = 1  # WALK ONLY
+    if not on_guard_active and not on_guard_ready:
+        # On Guard habis & cooldown -> retreat menjauh
+        away_x = -dist_x
+        away_y = -dist_y
+        scale = max(1.0, math.hypot(away_x, away_y) / MAX_DISP_PX)
+        target_dx = float(away_x / (MAX_DISP_PX * scale))
+        target_dy = float(away_y / (MAX_DISP_PX * scale))
+    else:
+        # On Guard aktif atau ready -> maju tempel dan hajar
+        scale = max(1.0, math.hypot(dist_x, dist_y) / MAX_DISP_PX)
+        target_dx = float(dist_x / (MAX_DISP_PX * scale))
+        target_dy = float(dist_y / (MAX_DISP_PX * scale))
+
+    return ActionSpec(combat_act, move_type, target_dx, target_dy)
+
+
+def select_kiter3_action(ent: Entity, opp: Entity, strafe_dir: float = 1.0) -> ActionSpec:
+    """
+    Kiter 3:
+    Hanya bergerak atas-bawah (osilasi vertikal), spam auto attack (1) dan decisive strike (2).
+    """
+    c_mask, m_mask = compute_masks(ent, opp)
+    if not ent.is_alive or ent.is_stunned:
+        return ActionSpec(0, 0, 0.0, 0.0)
+
+    combat_act = 2 if c_mask[2] else (1 if c_mask[1] else 0)
+
+    dist_x = opp.x - ent.x
+    # Jaga jarak horizontal agar tetap di jangkauan melee jika terlalu jauh
+    dx = dist_x if abs(dist_x) > 200.0 else 0.0
+    dy = strafe_dir * 150.0
+
+    scale = max(1.0, math.hypot(dx, dy) / MAX_DISP_PX)
+    return ActionSpec(combat_act, 1, float(dx / (MAX_DISP_PX * scale)), float(dy / (MAX_DISP_PX * scale)))
+
+
+def select_kiter4_action(ent: Entity, opp: Entity) -> ActionSpec:
+    """
+    Kiter 4:
+    Kombo 2341, pintar retreat setiap kali agent masih memiliki buff Prepared Strike atau On Guard!
+    """
+    c_mask, m_mask = compute_masks(ent, opp)
+    if not ent.is_alive or ent.is_stunned:
+        return ActionSpec(0, 0, 0.0, 0.0)
+
+    dist_x = opp.x - ent.x
+    dist_y = opp.y - ent.y
+    in_range = abs(dist_x) <= MELEE_RANGE_X and abs(dist_y) <= MELEE_RANGE_Y
+
+    combat_act = 5 if (c_mask[5] and (ent.hp / max(1.0, ent.max_hp)) < 0.6) else get_combo_2341(ent, opp, c_mask)
+    agent_has_buff = ("Prepared Strike" in opp.active_auras) or ("On Guard" in opp.active_auras)
+
+    if agent_has_buff:
+        # Retreat menjauh saat agent menyalakan buff
+        move_type = 2 if m_mask[2] else 1
+        away_x = -dist_x
+        away_y = -dist_y
+        scale = max(1.0, math.hypot(away_x, away_y) / MAX_DISP_PX)
+        target_dx = float(away_x / (MAX_DISP_PX * scale))
+        target_dy = float(away_y / (MAX_DISP_PX * scale))
+    else:
+        # Maju saat agent tidak ada buff
+        move_type = 2 if m_mask[2] else 1
+        scale = max(1.0, math.hypot(dist_x, dist_y) / MAX_DISP_PX)
+        target_dx = float(dist_x / (MAX_DISP_PX * scale))
+        target_dy = float(dist_y / (MAX_DISP_PX * scale))
+
+    return ActionSpec(combat_act, move_type, target_dx, target_dy)
+
+
+def select_sparring_opponent_action(
+    archetype_idx: int, ent: Entity, opp: Entity, strafe_dir: float = 1.0
+) -> ActionSpec:
+    """Dispatcher lawan tanding berbasis archetype index (0..3)."""
+    if archetype_idx == 0:
+        return select_kiter1_action(ent, opp)
+    elif archetype_idx == 1:
+        return select_kiter2_action(ent, opp)
+    elif archetype_idx == 2:
+        return select_kiter3_action(ent, opp, strafe_dir)
+    elif archetype_idx == 3:
+        return select_kiter4_action(ent, opp)
+    else:
+        return select_greedy_sparring_action(ent, opp)
+
+
 # ==============================================================================
 # ==============================================================================
 # 3. TRAINING PIPELINE & PARAMETER CONFIGURATION
@@ -496,6 +649,9 @@ def train():
     recent_len: deque = deque(maxlen=100)
     recent_win: deque = deque(maxlen=100)
     recent_trunc: deque = deque(maxlen=100)
+    kiter_wins: Dict[int, deque] = {k: deque(maxlen=50) for k in range(4)}
+    kiter3_strafe_dir: Dict[int, float] = {i: 1.0 for i in range(NUM_ENVS)}
+    kiter_names = ["kiter1", "kiter2", "kiter3", "kiter4"]
 
     start_time = time.time()
     total_steps = 0
@@ -558,15 +714,25 @@ def train():
                     target_dy=float(np.clip(xy_np[s_idx, 1], -1.0, 1.0)),
                 )
 
-            def build_noisy_greedy_act(me_ent: Entity, opp_ent: Entity) -> ActionSpec:
-                g = select_greedy_sparring_action(me_ent, opp_ent)
+            def build_sparring_opponent_act(env_idx: int, me_ent: Entity, opp_ent: Entity) -> ActionSpec:
+                k_idx = env_idx % 4
+                if k_idx == 2:
+                    if me_ent.y >= 420.0:
+                        kiter3_strafe_dir[env_idx] = -1.0
+                    elif me_ent.y <= 280.0:
+                        kiter3_strafe_dir[env_idx] = 1.0
+                    cur_dir = kiter3_strafe_dir[env_idx]
+                else:
+                    cur_dir = 1.0
+
+                g = select_sparring_opponent_action(k_idx, me_ent, opp_ent, strafe_dir=cur_dir)
                 if g.move_type == 0:
                     return g
                 return ActionSpec(
                     combat_act=g.combat_act,
                     move_type=g.move_type,
-                    target_dx=float(np.clip(g.target_dx + rng.normal(0.0, 0.05), -1.0, 1.0)),
-                    target_dy=float(np.clip(g.target_dy + rng.normal(0.0, 0.05), -1.0, 1.0)),
+                    target_dx=float(np.clip(g.target_dx + rng.normal(0.0, 0.02), -1.0, 1.0)),
+                    target_dy=float(np.clip(g.target_dy + rng.normal(0.0, 0.02), -1.0, 1.0)),
                 )
 
             step_rewards = [0.0] * NUM_STREAMS
@@ -576,15 +742,17 @@ def train():
 
             for i, env in enumerate(envs):
                 if i < n_quarter:
-                    # Agent (Blue p0) vs Greedy (Red p1)
+                    # Agent (Blue p0) vs Sparring Kiter (Red p1)
                     s0 = STREAM_IDX_LOOKUP[(i, 0)]
                     act0 = build_stream_act(s0)
-                    act1 = build_noisy_greedy_act(env.p1, env.p0)
+                    act1 = build_sparring_opponent_act(i, env.p1, env.p0)
                     (o0, _), (r0, _), done, info = env.step(act0, act1)
                     if done:
                         completed_matches += 1
                         o0, _ = env.reset()
-                        recent_win.append(1.0 if info["p0_kills"] > info["p1_kills"] else 0.0)
+                        is_win = 1.0 if info["p0_kills"] > info["p1_kills"] else 0.0
+                        recent_win.append(is_win)
+                        kiter_wins[i % 4].append(is_win)
                         recent_trunc.append(1.0 if info["match_time"] >= env.max_match_time else 0.0)
                     ep_ret[s0] += r0
                     ep_len[s0] += 1
@@ -599,15 +767,17 @@ def train():
                     next_obs_list[s0] = o0
 
                 elif i < 2 * n_quarter:
-                    # Greedy (Blue p0) vs Agent (Red p1)
+                    # Sparring Kiter (Blue p0) vs Agent (Red p1)
                     s1 = STREAM_IDX_LOOKUP[(i, 1)]
-                    act0 = build_noisy_greedy_act(env.p0, env.p1)
+                    act0 = build_sparring_opponent_act(i, env.p0, env.p1)
                     act1 = build_stream_act(s1)
                     (_, o1), (_, r1), done, info = env.step(act0, act1)
                     if done:
                         completed_matches += 1
                         _, o1 = env.reset()
-                        recent_win.append(1.0 if info["p1_kills"] > info["p0_kills"] else 0.0)
+                        is_win = 1.0 if info["p1_kills"] > info["p0_kills"] else 0.0
+                        recent_win.append(is_win)
+                        kiter_wins[i % 4].append(is_win)
                         recent_trunc.append(1.0 if info["match_time"] >= env.max_match_time else 0.0)
                     ep_ret[s1] += r1
                     ep_len[s1] += 1
@@ -748,16 +918,21 @@ def train():
             tr = float(np.mean(recent_trunc)) if recent_trunc else float("nan")
             sps = total_steps / max(1e-6, time.time() - start_time)
             match_str = f"{completed_matches}/{TARGET_MATCHES}" if TARGET_MATCHES > 0 else f"{completed_matches}"
+            kw_strs = [
+                f"k{k+1}:{np.mean(kiter_wins[k]):.2f}" if len(kiter_wins[k]) > 0 else f"k{k+1}:--"
+                for k in range(4)
+            ]
+            kw_summary = " ".join(kw_strs)
             print(
                 f"[Update {update:04d} | Matches: {match_str}] Steps: {total_steps:,} ({sps:,.0f}/s) | "
-                f"EpRet: {mret:.3f} | EpLen: {mlen:.0f} | WinRate: {wr:.2f} | Trunc: {tr:.2f} | "
+                f"EpRet: {mret:.3f} | EpLen: {mlen:.0f} | WinRate: {wr:.2f} [{kw_summary}] | Trunc: {tr:.2f} | "
                 f"pg: {pg_l / n_mb:.4f} | v: {v_l / n_mb:.4f} | ent: {ent_l / n_mb:.3f} | "
                 f"kl: {kl_l / n_mb:.4f} | clipfrac: {clipf / n_mb:.3f}"
             )
             if COLOSSEUM_MODE and len(recent_win) >= 50 and wr >= 0.75:
                 champ_pt = OUT_DIR / "stage1_colosseum_champion.pt"
                 torch.save(policy.state_dict(), champ_pt)
-                print(f"   ★ [STAGE 1 MILESTONE!] WinRate vs Greedy: {wr*100:.1f}% >= 75% | Checkpoint: {champ_pt.name}")
+                print(f"   ★ [STAGE 1 MILESTONE!] WinRate vs Kiters: {wr*100:.1f}% >= 75% | Checkpoint: {champ_pt.name}")
 
         if update % 20 == 0:
             torch.save(policy.state_dict(), OUT_DIR / "bludrut_ppo_warrior_ckpt.pt")

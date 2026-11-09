@@ -57,6 +57,10 @@ SEED=0
 OUTPUT_NAME="out_v1"
 RUN_LOCAL=0
 COLOSSEUM=0
+WARMSTART_FILE="sim/weights/stage1_colosseum_pure/bludrut_ppo_warrior.pt"
+if [ ! -f "$WARMSTART_FILE" ]; then
+  WARMSTART_FILE="sim/weights/imitation_warrior_base.pt"
+fi
 
 usage() {
   sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -91,6 +95,8 @@ while [[ $# -gt 0 ]]; do
       SEED="$2"; shift 2 ;;
     --out-name)
       OUTPUT_NAME="$2"; shift 2 ;;
+    --warmstart)
+      WARMSTART_FILE="$2"; shift 2 ;;
     --local)
       RUN_LOCAL=1; shift 1 ;;
     -h|--help)
@@ -168,7 +174,7 @@ else
   "$PYTHON_BIN" - \
     "$STAGE_DIR/train_kaggle_bundle.py" \
     "$MATCHES" "$KILLS" "$MAX_TIME" "$UPDATES" "$ENVS" \
-    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" "$COLOSSEUM" << 'PYEOF'
+    "$ROLLOUT_STEPS" "$CHUNK_LEN" "$LR" "$GAMMA" "$ENT_COEF" "$SEED" "$COLOSSEUM" "$WARMSTART_FILE" << 'PYEOF'
 import pathlib
 import sys
 
@@ -186,6 +192,7 @@ import sys
     ent_coef,
     seed,
     colosseum,
+    warmstart_path_str,
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -209,11 +216,12 @@ train_src = "\n".join(train_lines[train_start:])
 
 import base64
 
-warmstart_pt = pathlib.Path("sim/weights/imitation_warrior_base.pt")
+warmstart_pt = pathlib.Path(warmstart_path_str)
 if warmstart_pt.exists():
     warmstart_b64 = base64.b64encode(warmstart_pt.read_bytes()).decode("ascii")
-    print(f"[✓] Embedded base imitation weights ({len(warmstart_b64):,} chars base64)")
+    print(f"[✓] Embedded warm-start weights from {warmstart_pt} ({len(warmstart_b64):,} chars base64)")
 else:
+    print(f"[!] Warm-start file {warmstart_pt} not found, starting from scratch")
     warmstart_b64 = ""
 
 bundle = f'''#!/usr/bin/env python3
