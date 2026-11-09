@@ -1,7 +1,6 @@
 /**
  * @file weights.ts
- * Exported from imitation_warrior_base.pt
- * Calibrated for Bludrut Brawl 1v1
+ * Restored to calibrated imitation_warrior_base.pt
  */
 
 export const WEIGHTS: Record<string, any> = {

@@ -269,8 +269,8 @@ class Entity:
                 self.is_resting = False
                 if arena_colosseum:
                     self.cell = "Crosslower"
-                    self.x = 400.0 if self.team == 0 else 550.0
-                    self.y = 350.0
+                    self.x = SPAWN_COORDS["Left"]["x"] if self.team == 0 else SPAWN_COORDS["Right"]["x"]
+                    self.y = SPAWN_COORDS["Left"]["y"] if self.team == 0 else SPAWN_COORDS["Right"]["y"]
                 else:
                     sz_cell = "Enter0" if self.team == 0 else "Enter1"
                     self.cell = sz_cell
@@ -436,8 +436,8 @@ class BludrutBrawlEnv:
         self.p1_deaths = 0
         self.engaged_pvp = False
         if self.arena_colosseum:
-            self.p0.reset("Crosslower", 400.0, 350.0)
-            self.p1.reset("Crosslower", 550.0, 350.0)
+            self.p0.reset("Crosslower", SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+            self.p1.reset("Crosslower", SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
             self.p0.touched_mid = True
             self.p1.touched_mid = True
         else:
@@ -743,41 +743,18 @@ class BludrutBrawlEnv:
         if not me.is_alive:
             return 0.0
 
-        # 1. EHP Trade
+        # 1. EHP Trade (Murni Zero-Sum Pertukaran Darah)
         dmg_dealt = max(0.0, prev_opp_hp - opp.hp)
         dmg_taken = max(0.0, prev_me_hp - me.hp)
         r_ehp = ((dmg_dealt - dmg_taken) / me.max_hp) * 2.0
 
-        # 2. Resource Trade
-        delta_my_mp = me.mp - prev_me_mp
-        delta_opp_mp = opp.mp - prev_opp_mp
-        r_mana = ((delta_my_mp - delta_opp_mp) / 100.0) * 0.10
-
-        # 3. Spacing Dynamics
-        same_room = me.cell == opp.cell
-        in_melee = same_room and opp.is_alive and (abs(me.x - opp.x) <= MELEE_RANGE_X and abs(me.y - opp.y) <= MELEE_RANGE_Y)
-        my_ready_skills = sum(1 for i in range(2, 6) if me.cooldowns[i] <= 0.0 and me.gcd_rem <= 0.0)
-        all_cds_spent = all(me.cooldowns[i] > 1.0 for i in range(2, 6))
-
-        r_spacing = 0.0
-        if in_melee:
-            if my_ready_skills >= 2 or opp.is_stunned:
-                r_spacing += 0.005
-            elif all_cds_spent:
-                r_spacing -= 0.003
-
-        # 4. Sprint Penalty
-        r_kinetic = 0.0
-        if me.used_sprint and me_disp < 10.0:
-            r_kinetic -= 0.05
-
-        # 5. 2-Mode Zone Reward/Penalty & Safezone Regulations
+        # 2. Zone Reward/Penalty & Safezone Regulations
         r_regulations = self._compute_zone_reward(me, opp)
         if me.illegal_sz_entered:
             r_regulations -= 10.0
             me.illegal_sz_entered = False
 
-        return r_ehp + r_mana + r_spacing + r_kinetic + r_regulations
+        return r_ehp + r_regulations
 
     # --------------------------------------------------------------------------
     # PHYSICS & COMBAT INTERNAL ENGINES
