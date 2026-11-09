@@ -14,8 +14,8 @@ import type {
 } from "../state/types";
 
 function isMeleeRange(x1: number, y1: number, x2: number, y2: number): boolean {
-  // Rectangle combat range AQW: World.as abs(dx) <= 301*1.15 (~340px), abs(dy) <= 30*1.15 (~34px)
-  return Math.abs(x1 - x2) <= 340.0 && Math.abs(y1 - y2) <= 34.0;
+  // Rectangle combat range AQW: World.as abs(dx) <= 301*1.15 (~340px), abs(dy) <= 32px
+  return Math.abs(x1 - x2) <= 340.0 && Math.abs(y1 - y2) <= 32.0;
 }
 
 export function decideClassicWarriorGreedy(

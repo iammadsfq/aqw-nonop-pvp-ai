@@ -73,9 +73,9 @@ MAX_DIAG_DIST = math.hypot(FLOOR_WIDTH, FLOOR_HEIGHT)  # ~927.9 px
 
 # Parameter combat & jangkauan serangan (Persegi Panjang Standar AQW World.as:9398)
 # abs(dx) <= 301 * 1.15 = 346.15 px (tolerance ~340.0 px)
-# abs(dy) <= 30 * 1.15 = 34.5 px (vertical elevation limit ~34.0 px)
+# abs(dy) <= 32.0 px (vertical elevation limit disesuaikan 32.0 px)
 MELEE_RANGE_X = 340.0
-MELEE_RANGE_Y = 34.0
+MELEE_RANGE_Y = 32.0
 BASE_AUTO_DAMAGE = 150.0
 
 # Kecepatan & mobilitas

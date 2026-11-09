@@ -1,6 +1,7 @@
 /**
  * @file weights.ts
- * Pre-trained via Sequence Behavioral Cloning + Interactive DAgger
+ * Exported from imitation_warrior_base.pt
+ * Calibrated for Bludrut Brawl 1v1
  */
 
 export const WEIGHTS: Record<string, any> = {

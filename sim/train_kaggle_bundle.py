@@ -4,7 +4,7 @@ sim/train_kaggle_bundle.py
 Self-contained PPO Training Pipeline untuk Kaggle GPU & Local Training.
 Mendukung:
   1. Continuous 10-Kill Match dengan 4.0s Respawn Delay
-  2. Bounding Box Melee Range Flash AQW (dx <= 340.0, dy <= 34.0 px)
+  2. Bounding Box Melee Range Flash AQW (dx <= 340.0, dy <= 32.0 px)
   3. Dynamic ActiveAura domain model & passive buffs
   4. Regulasi Safezone (penalti masuk ilegal vs izin keluar pasca kill)
   5. 30-dim observation parity (17 self + 13 opp)
