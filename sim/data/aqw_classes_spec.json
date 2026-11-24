@@ -534,6 +534,267 @@
           }
         }
       ]
+    },
+    "Classic Ninja": {
+      "className": "Classic Ninja",
+      "itemId": 29,
+      "sClassCat": "M3",
+      "level": 100,
+      "enhancementNote": "Full Luck + Platinum PvP Amulet +5000 (base HP 3070; 8070 in Bludrut Brawl) — verified sAct + aura+p + stu + PvP ct 2026-11-24",
+      "maxHealth": 8070,
+      "maxMana": 100,
+      "walkSpeed": 8,
+      "wDPS": 158,
+      "aMRM": [
+        "Land the first strike in combat",
+        "Strike an enemy in combat (more effective on crits)",
+        "Cast Shadowburn on a target without Shadowblade (+20 MP)"
+      ],
+      "computedStats": {
+        "haste": 0.2188,
+        "strength": 245,
+        "wisdom": 115,
+        "dexterity": 214,
+        "endurance": 1214,
+        "intellect": 245,
+        "luck": 346,
+        "attackPower": 732,
+        "spellPower": 732,
+        "criticalChance": 0.4123,
+        "criticalMultiplier": 3.6968,
+        "evasionChance": 0.4136,
+        "hitChance": 0.1983,
+        "magicalOut": 1.3111,
+        "magicalIn": 0.6889
+      },
+      "rawSta": {
+        "_STR": 183, "$STR": 245, "_END": 152, "$END": 1214,
+        "_DEX": 152, "$DEX": 214, "_INT": 183, "$INT": 245,
+        "_WIS": 53, "$WIS": 115, "_LCK": 38, "$LCK": 346,
+        "$dsh": 50, "$ap": 732, "$sp": 732,
+        "$tdo": 0.4136, "$tcr": 0.4123, "$thi": 0.1983, "$tha": 0.2188,
+        "$cpo": 1, "$cpi": 1, "$cao": 1, "$cai": 1,
+        "$cmo": 1.3111, "$cmi": 0.6889, "$cdo": 1, "$cdi": 1,
+        "$cho": 1, "$chi": 1, "$cmc": 1, "$scm": 3.6968
+      },
+      "passives": [
+        {
+          "ref": "p1",
+          "nam": "Elusive",
+          "effects": [{"sta": "tdo", "typ": "+", "val": 0.15}]
+        },
+        {
+          "ref": "p2",
+          "nam": "Incisive",
+          "effects": [
+            {"sta": "tcr", "typ": "+", "val": 0.15},
+            {"sta": "thi", "typ": "+", "val": 0.1}
+          ]
+        }
+      ],
+      "skills": [
+        {
+          "id": 108, "ref": "aa", "nam": "Auto Attack", "typ": "aa",
+          "tgt": "h", "fx": "m", "damage": 0.8, "dsrc": "AP2",
+          "range": 301, "mp": 0, "cd": 1500, "auto": true, "DmgFct": 2
+        },
+        {
+          "id": 128, "ref": "a1", "nam": "Crosscut", "typ": "p",
+          "tgt": "h", "fx": "m", "damage": 1.5, "dsrc": "AP2",
+          "range": 301, "mp": 15, "cd": 2000
+        },
+        {
+          "id": 129, "ref": "a2", "nam": "Shadowblade", "typ": "pm",
+          "tgt": "h", "fx": "w", "damage": 0.5, "dsrc": "APSP2",
+          "range": 301, "mp": 25, "cd": 12000,
+          "aura": "Shadowblade", "dur": 6,
+          "effects": {"thi": -0.5}
+        },
+        {
+          "id": 130, "ref": "a3", "nam": "Shadowburn", "typ": "pm",
+          "tgt": "h", "fx": "m", "damage": 0.5, "dsrc": "APSP2",
+          "range": 808, "mp": 5, "cd": 6000,
+          "aura": "Shadowburn", "dur": 3, "requiresAuraForStun": "Shadowblade",
+          "elseReturnMp": 20
+        },
+        {
+          "id": 131, "ref": "a4", "nam": "Thin Air", "typ": "p",
+          "tgt": "s", "fx": "m", "range": 301, "mp": 30, "cd": 30000,
+          "aura": "Thin Air", "dur": 30,
+          "onHitStackEffects": {"tdo": 0.05, "tha": 0.05}
+        }
+      ]
+    },
+    "Classic Defender": {
+      "className": "Classic Defender",
+      "itemId": 13486,
+      "sClassCat": "M1",
+      "level": 100,
+      "enhancementNote": "Full Luck + Platinum PvP Amulet +5000 (base HP 3745; 8745 in Bludrut Brawl) — verified sAct + aura+p + stu + PvP ct 2026-11-24",
+      "maxHealth": 8745,
+      "maxMana": 100,
+      "walkSpeed": 8,
+      "wDPS": 163,
+      "aMRM": [
+        "Strike an enemy in combat (more effective on crits)",
+        "Are struck by an enemy in combat"
+      ],
+      "computedStats": {
+        "haste": 0.1326,
+        "strength": 268,
+        "wisdom": 138,
+        "dexterity": 230,
+        "endurance": 1349,
+        "intellect": 100,
+        "luck": 354,
+        "attackPower": 784,
+        "spellPower": 200,
+        "criticalChance": 0.376,
+        "criticalMultiplier": 3.7476,
+        "evasionChance": 0.2251,
+        "hitChance": 0.1034,
+        "magicalOut": 1.0,
+        "magicalIn": 0.873
+      },
+      "rawSta": {
+        "_STR": 206, "$STR": 268, "_END": 229, "$END": 1349,
+        "_DEX": 168, "$DEX": 230, "_INT": 38, "$INT": 100,
+        "_WIS": 76, "$WIS": 138, "_LCK": 46, "$LCK": 354,
+        "$dsh": 50, "$ap": 784, "$sp": 200,
+        "$tdo": 0.2251, "$tcr": 0.376, "$thi": 0.1034, "$tha": 0.1326,
+        "$cpo": 1, "$cpi": 1, "$cao": 1, "$cai": 1,
+        "$cmo": 1, "$cmi": 0.873, "$cdo": 1, "$cdi": 1,
+        "$cho": 1, "$chi": 1, "$cmc": 1, "$scm": 3.7476
+      },
+      "passives": [
+        {
+          "ref": "p1",
+          "nam": "Aggression",
+          "effects": [{"sta": "tcr", "typ": "+", "val": 0.1}]
+        },
+        {
+          "ref": "p2",
+          "nam": "Permanance",
+          "effects": [{"sta": "END", "typ": "*", "val": 1.2}]
+        }
+      ],
+      "skills": [
+        {
+          "id": 16, "ref": "aa", "nam": "Auto Attack", "typ": "aa",
+          "tgt": "h", "fx": "m", "damage": 1.0, "dsrc": "AP2",
+          "range": 301, "mp": 0, "cd": 2000, "auto": true
+        },
+        {
+          "id": 60, "ref": "a1", "nam": "Commanding Strike", "typ": "p",
+          "tgt": "h", "fx": "m", "damage": 0.75, "dsrc": "AP2",
+          "range": 301, "mp": 10, "cd": 3000, "Taunt": 1,
+          "aura": "Focus", "dur": 6
+        },
+        {
+          "id": 61, "ref": "a2", "nam": "Crushing Sweep", "typ": "p",
+          "tgt": "h", "tgtMin": 1, "tgtMax": 2, "fx": "m", "damage": 0.75, "dsrc": "AP2",
+          "range": 301, "mp": 20, "cd": 4000, "HateMod": 2,
+          "aura": "Crushed", "dur": 10,
+          "effects": {"cao": -0.15, "cai": 0.1}
+        },
+        {
+          "id": 62, "ref": "a3", "nam": "Retaliation", "typ": "p",
+          "tgt": "h", "fx": "m", "damage": 3.3, "dsrc": "AP2",
+          "range": 301, "mp": 25, "cd": 5000
+        },
+        {
+          "id": 63, "ref": "a4", "nam": "Defender's Oath", "typ": "m",
+          "tgt": "f", "fx": "w", "damage": -1.75, "dsrc": "AP2",
+          "range": 3000, "mp": 30, "cd": 30000,
+          "aura": "Safeguard", "dur": 8, "shieldVal": 784
+        }
+      ]
+    },
+    "Classic Dragonlord": {
+      "className": "Classic Dragonlord",
+      "itemId": 5086,
+      "sClassCat": "M4",
+      "level": 100,
+      "enhancementNote": "Full Luck + Platinum PvP Amulet +5000 (base HP 2995; 7995 in Bludrut Brawl) — verified sAct + aura+p + stu + PvP ct 2026-11-24",
+      "maxHealth": 7995,
+      "maxMana": 100,
+      "walkSpeed": 8,
+      "wDPS": 172,
+      "aMRM": [
+        "Gain mana from all hits landed in combat (especially crits), proportional to damage relative to own max HP"
+      ],
+      "computedStats": {
+        "haste": 0.2375,
+        "strength": 291,
+        "wisdom": 108,
+        "dexterity": 291,
+        "endurance": 1199,
+        "intellect": 77,
+        "luck": 415,
+        "attackPower": 873,
+        "spellPower": 154,
+        "criticalChance": 0.4141,
+        "criticalMultiplier": 4.1349,
+        "evasionChance": 0.2447,
+        "hitChance": 0.1266,
+        "outgoingDmgMult": 1.15,
+        "incomingDmgMult": 0.9,
+        "magicalOut": 1.0,
+        "magicalIn": 0.9022
+      },
+      "rawSta": {
+        "_STR": 229, "$STR": 291, "_END": 137, "$END": 1199,
+        "_DEX": 229, "$DEX": 291, "_INT": 15, "$INT": 77,
+        "_WIS": 46, "$WIS": 108, "_LCK": 107, "$LCK": 415,
+        "$dsh": 50, "$ap": 873, "$sp": 154,
+        "$tdo": 0.2447, "$tcr": 0.4141, "$thi": 0.1266, "$tha": 0.2375,
+        "$cpo": 1, "$cpi": 1, "$cao": 1.15, "$cai": 0.9,
+        "$cmo": 1, "$cmi": 0.9022, "$cdo": 1, "$cdi": 1,
+        "$cho": 1, "$chi": 1, "$cmc": 1, "$scm": 4.1349
+      },
+      "passives": [
+        {
+          "ref": "p1",
+          "nam": "Furious",
+          "effects": [{"sta": "cao", "typ": "+", "val": 0.15}]
+        },
+        {
+          "ref": "p2",
+          "nam": "Resolute",
+          "effects": [{"sta": "cai", "typ": "+", "val": -0.1}]
+        }
+      ],
+      "skills": [
+        {
+          "id": 9, "ref": "aa", "nam": "Auto Attack", "typ": "aa",
+          "tgt": "h", "fx": "m", "damage": 1.1, "dsrc": "AP2",
+          "range": 301, "mp": 0, "cd": 2000, "auto": true
+        },
+        {
+          "id": 74, "ref": "a1", "nam": "Cleave", "typ": "p",
+          "tgt": "h", "tgtMin": 1, "tgtMax": 2, "fx": "m", "damage": 0.66, "dsrc": "AP2",
+          "range": 401, "mp": 20, "cd": 4000
+        },
+        {
+          "id": 75, "ref": "a2", "nam": "Heated Blade", "typ": "p",
+          "tgt": "h", "fx": "w", "damage": 0.4, "dsrc": "AP2",
+          "range": 301, "mp": 15, "cd": 4000,
+          "aura": "Searing Heat", "dur": 10, "maxStacks": 4,
+          "effects": {"tha": -0.05, "thi": -0.05}
+        },
+        {
+          "id": 76, "ref": "a3", "nam": "Lifestealer", "typ": "p",
+          "tgt": "h", "fx": "m", "damage": 1.0, "dsrc": "HPSteal2",
+          "range": 301, "mp": 35, "cd": 10000
+        },
+        {
+          "id": 77, "ref": "a4", "nam": "Cursed Blade", "typ": "p",
+          "tgt": "h", "tgtMin": 1, "tgtMax": 2, "fx": "w", "damage": 1.0, "dsrc": "MPd",
+          "range": 401, "mp": 20, "cd": 8000,
+          "aura": "Cursed Blood", "dur": 12,
+          "effects": {"cai": 0.12}
+        }
+      ]
     }
   },
   "aurasCatalog": {
@@ -620,6 +881,69 @@
       "type": "s",
       "effects": {
         "cmc": -0.5
+      }
+    },
+    "Shadowblade": {
+      "name": "Shadowblade",
+      "duration": 6,
+      "type": "s",
+      "effects": {
+        "thi": -0.5
+      }
+    },
+    "Shadowburn": {
+      "name": "Shadowburn",
+      "duration": 3,
+      "category": "stun",
+      "type": "s"
+    },
+    "Thin Air": {
+      "name": "Thin Air",
+      "duration": 30,
+      "type": "s",
+      "onHitStackEffects": {
+        "tdo": 0.05,
+        "tha": 0.05
+      }
+    },
+    "Safeguard": {
+      "name": "Safeguard",
+      "duration": 8,
+      "type": "s",
+      "value": 784,
+      "shield": true
+    },
+    "Crushed": {
+      "name": "Crushed",
+      "duration": 10,
+      "type": "s",
+      "effects": {
+        "cao": -0.15,
+        "cai": 0.1
+      }
+    },
+    "Focus": {
+      "name": "Focus",
+      "duration": 6,
+      "type": "s",
+      "taunt": true
+    },
+    "Searing Heat": {
+      "name": "Searing Heat",
+      "duration": 10,
+      "type": "s",
+      "maxStacks": 4,
+      "effects": {
+        "tha": -0.05,
+        "thi": -0.05
+      }
+    },
+    "Cursed Blood": {
+      "name": "Cursed Blood",
+      "duration": 12,
+      "type": "s",
+      "effects": {
+        "cai": 0.12
       }
     }
   },
