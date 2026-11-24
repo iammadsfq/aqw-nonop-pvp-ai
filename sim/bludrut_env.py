@@ -21,6 +21,9 @@ try:
         CELL_GRAPH_DIST,
         WALK_BOUNDS,
         ROOM_DOORS,
+        ROOM_SOLIDS,
+        AVATAR_SOLID_PAD_X,
+        AVATAR_SOLID_PAD_Y,
         SAFEZONE_SPAWN,
         SPAWN_COORDS,
         BLUDRUT_NPCS,
@@ -96,7 +99,7 @@ DEFAULT_MAX_MATCH_TIME = 1200.0     # 20 Menit (12000 tick) batas maksimum serve
 # ==============================================================================
 @dataclass(frozen=True)
 class ActionSpec:
-    combat_act: int = 0         # 0: None, 1: AA, 2..5: S1..S4
+    combat_act: int = 0         # 0: None, 1..4: S1..S4 (AA berjalan otomatis di background)
     move_type: int = 0          # 0: Stand, 1: Walk, 2: Sprint
     target_dx: float = 0.0      # Continuous normalized displacement [-1.0, 1.0]
     target_dy: float = 0.0      # Continuous normalized displacement [-1.0, 1.0]
@@ -191,11 +194,11 @@ class Entity:
     # Dynamic Aura Management
     active_auras: Dict[str, ActiveAura] = field(default_factory=dict)
 
-    # Base Stats (Class-agnostic baseline 1.0 untuk in/out damage multiplier)
-    dodge_rate: float = 0.2029
-    crit_rate: float = 0.2285
-    crit_mult: float = 2.9032
-    base_haste: float = 0.1054
+    # Base Stats (Battle Warrior Lv100 Full Luck dari sim/data/aqw_classes_spec.json)
+    dodge_rate: float = 0.2253
+    crit_rate: float = 0.2763
+    crit_mult: float = 3.7540
+    base_haste: float = 0.1327  # Cooldown reduction default lv100 full luck: 13.27%
     base_cpo: float = 1.00
     base_cai: float = 1.00
 
@@ -203,10 +206,18 @@ class Entity:
     can_enter_sz: bool = False
     touched_mid: bool = False
     illegal_sz_entered: bool = False
+    entered_deadend_cell: str = ""
+    attempted_move: bool = False
     used_sprint: bool = False
     sprint_rem: float = 0.0
     respawn_timer: float = 0.0
     is_resting: bool = False
+
+    # Committed Point-and-Click Movement State (AQW Flash Stun-Sliding Physics)
+    dest_x: float = 0.0
+    dest_y: float = 0.0
+    move_speed: float = 0.0
+    is_moving: bool = False
 
     @property
     def is_stunned(self) -> bool:
@@ -228,6 +239,18 @@ class Entity:
                 mult *= (1.0 + a.effects["cpo"])
         return max(0.0, mult)
 
+    @property
+    def cdr(self) -> float:
+        """Cooldown reduction stat (base_haste + aura modifiers, capped at 50%)."""
+        val = self.base_haste
+        for a in self.active_auras.values():
+            if a.duration_rem > 0.0:
+                if "cdr" in a.effects:
+                    val += a.effects["cdr"]
+                if "haste" in a.effects:
+                    val += a.effects["haste"]
+        return float(min(0.50, max(0.0, val)))
+
     def reset(self, cell: str, x: float, y: float) -> None:
         self.cell = cell
         self.x = x
@@ -245,9 +268,15 @@ class Entity:
         self.can_enter_sz = False
         self.touched_mid = False
         self.illegal_sz_entered = False
+        self.entered_deadend_cell = ""
+        self.attempted_move = False
         self.used_sprint = False
         self.sprint_rem = 0.0
         self.is_resting = False
+        self.dest_x = x
+        self.dest_y = y
+        self.move_speed = 0.0
+        self.is_moving = False
 
     def tick_status(self, dt: float, is_regen_tick: bool, arena_colosseum: bool = False) -> None:
         if not self.is_alive:
@@ -278,6 +307,10 @@ class Entity:
                     self.cell = sz_cell
                     self.x = SAFEZONE_SPAWN[sz_cell]["x"]
                     self.y = SAFEZONE_SPAWN[sz_cell]["y"]
+                self.dest_x = self.x
+                self.dest_y = self.y
+                self.move_speed = 0.0
+                self.is_moving = False
             return
 
         self.gcd_rem = max(0.0, self.gcd_rem - dt)
@@ -440,23 +473,214 @@ class BludrutBrawlEnv:
         self.p1_deaths = 0
         self.engaged_pvp = False
         if self.arena_colosseum:
-            self.p0.reset("Crosslower", SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
-            self.p1.reset("Crosslower", SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
+            if not self.colosseum_doors:
+                p0_x = self.rng.uniform(100.0, 860.0)
+                p0_y = self.rng.uniform(270.0, 485.0)
+                p1_x = self.rng.uniform(100.0, 860.0)
+                p1_y = self.rng.uniform(270.0, 485.0)
+                self.p0.reset("Crosslower", p0_x, p0_y)
+                self.p1.reset("Crosslower", p1_x, p1_y)
+            else:
+                # Stage 2 (Doors Active): 50% duel langsung di Crosslower, 50% lintas ruangan (1-2 hop sekitar Mid)
+                # agar 8 sensor pintu selalu aktif sejak Update 1 dan memutus kolaps STAND.
+                if self.rng.random() < 0.5:
+                    p0_cell = "Crosslower"
+                    p1_cell = "Crosslower"
+                else:
+                    stage2_cells_p0 = ["Crosslower", "Crossupper", "Morale0A", "Morale1A", "Morale0B", "Morale1B"]
+                    stage2_cells_p1 = ["Crosslower", "Crossupper", "Morale0A", "Morale1A"]
+                    p0_cell = self.rng.choice(stage2_cells_p0)
+                    p1_choices = [c for c in stage2_cells_p1 if c != p0_cell]
+                    p1_cell = self.rng.choice(p1_choices)
+                p0_x = self.rng.uniform(160.0, 800.0)
+                p0_y = self.rng.uniform(325.0, 425.0)
+                p1_x = self.rng.uniform(160.0, 800.0)
+                p1_y = self.rng.uniform(325.0, 425.0)
+                self.p0.reset(p0_cell, p0_x, p0_y)
+                self.p1.reset(p1_cell, p1_x, p1_y)
             self.p0.touched_mid = True
             self.p1.touched_mid = True
         else:
-            self.p0.reset("Enter0", SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"])
-            self.p1.reset("Enter1", SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
+            # Stage 3 (Full 16-Screen Bludrut Map — v53 Mixed-Spawn Curriculum):
+            # - 35% spawn standar Bludrut (Enter0 vs Enter1 -> kuasai rute 4-hop & hindari Captain)
+            # - 35% spawn lintas-ruangan (1-2 hop / upper map termasuk Crossupper, Resource, Captain)
+            #       agar nol blind-spot di pintu atas-tengah (Crosslower -> Crossupper) & dead-end
+            # - 30% spawn duel satu-ruangan (Crosslower/Crossupper/MoraleA) agar same-cell chasing
+            #       4-arah tidak pernah tergerus (anti catastrophic forgetting!)
+            r_spawn = self.rng.random()
+            if r_spawn < 0.35:
+                self.p0.reset("Enter0", SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"])
+                self.p1.reset("Enter1", SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
+            elif r_spawn < 0.70:
+                cross_cells = [
+                    "Crosslower", "Crossupper", "Crossupper",
+                    "Morale0A", "Morale0B", "Morale0C",
+                    "Morale1A", "Morale1B", "Morale1C",
+                    "Captain0", "Captain1",
+                    "Resource0A", "Resource0B", "Resource1A", "Resource1B",
+                ]
+                p0_cell = self.rng.choice(cross_cells)
+                p1_choices = [c for c in cross_cells if c != p0_cell]
+                p1_cell = self.rng.choice(p1_choices)
+                self.p0.reset(p0_cell, self.rng.uniform(140.0, 820.0), self.rng.uniform(315.0, 435.0))
+                self.p1.reset(p1_cell, self.rng.uniform(140.0, 820.0), self.rng.uniform(315.0, 435.0))
+                self.p0.touched_mid = True
+                self.p1.touched_mid = True
+            else:
+                duel_cells = ["Crosslower", "Crosslower", "Crossupper", "Morale0A", "Morale1A"]
+                d_cell = self.rng.choice(duel_cells)
+                # Pastikan spawn tidak jatuh di dalam blok isSolid sudut atas (y <= 312 di x < 120 / x > 865)
+                self.p0.reset(d_cell, self.rng.uniform(135.0, 845.0), self.rng.uniform(315.0, 470.0))
+                self.p1.reset(d_cell, self.rng.uniform(135.0, 845.0), self.rng.uniform(315.0, 470.0))
+                self.p0.touched_mid = True
+                self.p1.touched_mid = True
         self._init_npcs()
         return self._get_obs(self.p0, self.p1), self._get_obs(self.p1, self.p0)
 
     # --------------------------------------------------------------------------
-    # OBSERVATION EXTRACTORS (FULL DYNAMIC RANGE SCALING)
+    # SWF SOLID COLLIDER HELPERS (asset_23 isSolid=true)
     # --------------------------------------------------------------------------
-    def _extract_self_features(self, me: Entity) -> List[float]:
+    @staticmethod
+    def _seg_hits_box(
+        x1: float, y1: float, x2: float, y2: float,
+        bx_min: float, bx_max: float, by_min: float, by_max: float
+    ) -> bool:
+        if (bx_min <= x1 <= bx_max and by_min <= y1 <= by_max) or (
+            bx_min <= x2 <= bx_max and by_min <= y2 <= by_max
+        ):
+            return True
+        dx = x2 - x1
+        dy = y2 - y1
+        p = (-dx, dx, -dy, dy)
+        q = (x1 - bx_min, bx_max - x1, y1 - by_min, by_max - y1)
+        u1, u2 = 0.0, 1.0
+        for pi, qi in zip(p, q):
+            if pi == 0.0:
+                if qi < 0.0:
+                    return False
+            else:
+                t = qi / pi
+                if pi < 0.0:
+                    if t > u2:
+                        return False
+                    if t > u1:
+                        u1 = t
+                else:
+                    if t < u1:
+                        return False
+                    if t < u2:
+                        u2 = t
+        return u1 <= u2
+
+    @classmethod
+    def _point_in_solid(cls, cell: str, px: float, py: float) -> bool:
+        for s in ROOM_SOLIDS.get(cell, ()):
+            if (
+                s.x_min - AVATAR_SOLID_PAD_X <= px <= s.x_max + AVATAR_SOLID_PAD_X
+                and s.y_min - AVATAR_SOLID_PAD_Y <= py <= s.y_max + AVATAR_SOLID_PAD_Y
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _seg_hits_solid(cls, cell: str, x1: float, y1: float, x2: float, y2: float) -> bool:
+        for s in ROOM_SOLIDS.get(cell, ()):
+            if cls._seg_hits_box(
+                x1, y1, x2, y2,
+                s.x_min - AVATAR_SOLID_PAD_X,
+                s.x_max + AVATAR_SOLID_PAD_X,
+                s.y_min - AVATAR_SOLID_PAD_Y,
+                s.y_max + AVATAR_SOLID_PAD_Y,
+            ):
+                return True
+        return False
+
+    # --------------------------------------------------------------------------
+    # OBSERVATION EXTRACTORS (FULL DYNAMIC RANGE SCALING + ROOM-AWARE DOORS)
+    # --------------------------------------------------------------------------
+    def _door_rel_vec(
+        self, me: Entity, door: DoorTrigger, avoid_center_door: bool = True
+    ) -> Tuple[float, float]:
+        """Vektor relatif ternormalisasi menuju titik trigger pintu (SWF obstacle-aware utk Captain/Crossupper & blok isSolid sudut)."""
+        if door.y_min >= 450.0:
+            # Pintu bawah lebar penuh (Crossupper -> Crosslower, Captain0/1 -> Morale0C/1C)
+            door_x = float(np.clip(me.x, door.x_min, door.x_max))
+            door_y = 485.0
+        else:
+            door_x = 0.5 * (door.x_min + door.x_max)
+            door_y = 0.5 * (door.y_min + door.y_max)
+            if avoid_center_door:
+                # 1. Hindari pintu tengah Captain0/1 (Morale0C/1C) & Crossupper (Crosslower) lewat koridor bawah y=370
+                if door.target_cell not in ("Captain0", "Captain1", "Crossupper"):
+                    obs_band = None
+                    if me.cell in ("Morale0C", "Morale1C"):
+                        obs_band = (385.0, 590.0)
+                    elif me.cell == "Crosslower":
+                        obs_band = (415.0, 560.0)
+                    if obs_band is not None:
+                        ox_min, ox_max = obs_band
+                        if (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
+                            door_y = 370.0
+                # 2. Hindari blok isSolid sudut kiri-atas / kanan-atas (asset_23 SWF):
+                # Jika garis lurus ke pintu terhalang blok sudut (mis. posisi di samping luar batang pintu),
+                # arahkan dulu ke depan pintu di bawah ujung blok sudut (door_x, 355.0) sebelum naik masuk!
+                if door_y < 330.0 and self._seg_hits_solid(me.cell, me.x, me.y, door_x, door_y):
+                    door_y = 355.0
+        dx = float(np.clip((door_x - me.x) / FLOOR_WIDTH, -1.0, 1.0))
+        dy = float(np.clip((door_y - me.y) / FLOOR_HEIGHT, -1.0, 1.0))
+        return dx, dy
+
+    def _best_door_to_goal(self, me: Entity, goal_cell: str) -> Optional[DoorTrigger]:
+        if me.cell == goal_cell:
+            return None
+        doors = ROOM_DOORS.get(me.cell, [])
+        best_door = None
+        best_hops = 999
+        for d in doors:
+            if d.target_cell == "Enter0" and me.team != 0:
+                continue
+            if d.target_cell == "Enter1" and me.team != 1:
+                continue
+            hops = CELL_GRAPH_DIST.get((d.target_cell, goal_cell), 99)
+            if hops < best_hops:
+                best_hops = hops
+                best_door = d
+        return best_door
+
+    def _nearest_door_vec(self, me: Entity) -> Tuple[float, float]:
+        doors = [
+            d for d in ROOM_DOORS.get(me.cell, [])
+            if not (d.target_cell == "Enter0" and me.team != 0)
+            and not (d.target_cell == "Enter1" and me.team != 1)
+        ]
+        if not doors:
+            return 0.0, 0.0
+        best_vec = (0.0, 0.0)
+        best_dist = float("inf")
+        for d in doors:
+            vx, vy = self._door_rel_vec(me, d, avoid_center_door=False)
+            dist = math.hypot(vx, vy)
+            if dist < best_dist:
+                best_dist = dist
+                best_vec = (vx, vy)
+        return best_vec
+
+    def _extract_self_features(self, me: Entity, opp: Entity) -> List[float]:
         cell_idx = float(SCREEN_INDICES.get(me.cell, 0)) / 15.0
         norm_x = min(1.0, max(0.0, (me.x - FLOOR_X_MIN) / FLOOR_WIDTH))
         norm_y = min(1.0, max(0.0, (me.y - FLOOR_Y_MIN) / FLOOR_HEIGHT))
+
+        # 8 Fitur Persepsi Pintu Spasial (adaptif terhadap konfigurasi pintu tiap ruangan)
+        mid_door = self._best_door_to_goal(me, "Crosslower")
+        mid_dx, mid_dy = self._door_rel_vec(me, mid_door) if mid_door else (0.0, 0.0)
+
+        opp_goal = opp.cell if opp.is_alive else "Crosslower"
+        opp_door = self._best_door_to_goal(me, opp_goal)
+        opp_dx, opp_dy = self._door_rel_vec(me, opp_door) if opp_door else (0.0, 0.0)
+
+        near_dx, near_dy = self._nearest_door_vec(me)
+        hops_mid = min(1.0, CELL_GRAPH_DIST.get((me.cell, "Crosslower"), 5) / 5.0)
+        hops_opp = min(1.0, CELL_GRAPH_DIST.get((me.cell, opp_goal), 5) / 5.0)
 
         return [
             me.hp / me.max_hp,
@@ -474,8 +698,17 @@ class BludrutBrawlEnv:
             1.0 if (me.cooldowns[4] <= 0.0 and me.gcd_rem <= 0.0) else 0.0,
             1.0 if (me.cooldowns[5] <= 0.0 and me.gcd_rem <= 0.0) else 0.0,
             me.incoming_dmg_mult / 2.0, # Baseline 1.0 -> 0.5; range [0.0, 1.0]
-            me.outgoing_dmg_mult / 2.0, # ini sebelumnya hilang
+            me.outgoing_dmg_mult / 2.0,
             1.0 if me.is_stunned else 0.0,
+            # Door & Minimap Perception (17..24)
+            mid_dx,
+            mid_dy,
+            opp_dx,
+            opp_dy,
+            near_dx,
+            near_dy,
+            hops_mid,
+            hops_opp,
         ]
 
     def _extract_opponent_features(self, me: Entity, opp: Entity) -> List[float]:
@@ -485,9 +718,12 @@ class BludrutBrawlEnv:
         if same_cell:
             rel_x = float(np.clip((opp.x - me.x) / FLOOR_WIDTH, -1.0, 1.0))
             rel_y = float(np.clip((opp.y - me.y) / FLOOR_HEIGHT, -1.0, 1.0))
+            melee_dx = float(np.clip((opp.x - me.x) / MELEE_RANGE_X, -1.0, 1.0))
+            melee_dy = float(np.clip((opp.y - me.y) / MELEE_RANGE_Y, -1.0, 1.0))
             in_melee = 1.0 if (abs(opp.x - me.x) <= MELEE_RANGE_X and abs(opp.y - me.y) <= MELEE_RANGE_Y) else 0.0
         else:
             rel_x, rel_y = 0.0, 0.0
+            melee_dx, melee_dy = 0.0, 0.0
             in_melee = 0.0
 
         return [
@@ -504,11 +740,28 @@ class BludrutBrawlEnv:
             opp.incoming_dmg_mult / 2.0,
             1.0 if opp.is_stunned else 0.0,
             opp.outgoing_dmg_mult / 2.0, # Baseline 1.1x -> 0.55; 1.265x -> 0.6325
+            melee_dx,
+            melee_dy,
         ]
 
     def _get_obs(self, me: Entity, opp: Entity) -> np.ndarray:
-        obs = np.array(self._extract_self_features(me) + self._extract_opponent_features(me, opp), dtype=np.float32)
+        obs = np.array(self._extract_self_features(me, opp) + self._extract_opponent_features(me, opp), dtype=np.float32)
         return np.clip(obs, -1.0, 1.0)
+
+    def _get_critic_obs(self, me: Entity, opp: Entity) -> np.ndarray:
+        """Asymmetric Critic observation (45-dim): 40-dim Actor obs + 5-dim privileged opponent state."""
+        actor_obs = self._get_obs(me, opp)
+        priv = np.array(
+            [
+                min(1.0, opp.cooldowns[2] / 20.0),
+                min(1.0, opp.cooldowns[3] / 20.0),
+                min(1.0, opp.cooldowns[4] / 20.0),
+                min(1.0, opp.cooldowns[5] / 20.0),
+                opp.sp / max(1.0, opp.max_sp),
+            ],
+            dtype=np.float32,
+        )
+        return np.concatenate([actor_obs, np.clip(priv, 0.0, 1.0)])
 
     # --------------------------------------------------------------------------
     # STEP EXECUTION
@@ -553,7 +806,9 @@ class BludrutBrawlEnv:
         self._process_movement(self.p0, act0)
         self._process_movement(self.p1, act1)
 
-        # 3. Combat Phase
+        # 3. Combat Phase (Auto Attack otomatis di background + Skill 1..4 manual)
+        self._process_auto_attack(self.p0, self.p1)
+        self._process_auto_attack(self.p1, self.p0)
         self._process_combat(self.p0, self.p1, act0.combat_act)
         self._process_combat(self.p1, self.p0, act1.combat_act)
 
@@ -671,6 +926,10 @@ class BludrutBrawlEnv:
             elif self.p1_kills > self.p0_kills:
                 r1 += 50.0
                 r0 -= 50.0
+            else:
+                hp_diff_p0 = (self.p0.hp - self.p1.hp) / max(1.0, self.p0.max_hp)
+                r0 += -25.0 + hp_diff_p0 * 10.0
+                r1 += -25.0 - hp_diff_p0 * 10.0
             done = True
 
         info = {
@@ -692,20 +951,22 @@ class BludrutBrawlEnv:
     def _compute_zone_reward(self, me: Entity, opp: Entity) -> float:
         """
         2-Mode Zone Reward/Penalty System:
-        - Skala: berdiam di B1 (Morale A, rasio -2.0) selama 50s = -10.0 (setara 1 death).
-          Artinya rate per detik = ratio * 0.10, dan rate per tick (0.1s) = ratio * 0.10 * DT.
-        - Mode 1 (opp.touched_mid == False): awal match / baru ada yg respawn & belum ketemu.
-        - Mode 2 (opp.touched_mid == True): musuh sudah menyentuh Crosslower atau sudah ketemu di cell yg sama.
+        - JANGAN pernah menghukum duel aktif: jika me.cell == opp.cell di ruangan combat (bukan Safezone),
+          penalti zona = 0.0 agar agent tidak takut mengejar lawan ke Crossupper / MoraleA!
+        - Di luar duel seruangan, tetap hukum camping di base/dead-end (Enter, Captain, ResourceB, MoraleC/B).
         """
-        is_mode_2 = opp.touched_mid
         cell = me.cell
+        if opp.is_alive and cell == opp.cell and cell not in ("Enter0", "Enter1"):
+            return 0.0
+
+        is_mode_2 = opp.touched_mid
         my_side = "0" if me.team == 0 else "1"
         opp_side = "1" if me.team == 0 else "0"
 
         if cell == "Crosslower":
             ratio = 0.0
         elif cell == "Crossupper":
-            ratio = -0.5
+            ratio = -0.3
         elif cell in ("Enter0", "Enter1", "Captain0", "Captain1", "Resource0B", "Resource1B"):
             ratio = -5.0
         elif cell in ("Resource0A", "Resource1A"):
@@ -715,9 +976,12 @@ class BludrutBrawlEnv:
         elif cell == f"Morale{my_side}B":
             ratio = -3.0
         elif cell == f"Morale{my_side}A":
-            ratio = -2.0
+            ratio = -0.5 if (opp.is_alive and CELL_GRAPH_DIST.get((cell, opp.cell), 9) <= 1) else -2.0
         elif cell == f"Morale{opp_side}A":
-            ratio = -2.0 if is_mode_2 else 0.5
+            if not is_mode_2:
+                ratio = 0.5
+            else:
+                ratio = -0.5 if (opp.is_alive and CELL_GRAPH_DIST.get((cell, opp.cell), 9) <= 1) else -2.0
         elif cell == f"Morale{opp_side}B":
             ratio = -3.0 if is_mode_2 else 1.0
         elif cell == f"Morale{opp_side}C":
@@ -758,19 +1022,60 @@ class BludrutBrawlEnv:
             r_regulations -= 10.0
             me.illegal_sz_entered = False
 
-        return r_ehp + r_regulations
+        # 2b. One-Shot Wrong-Door Penalty: hukum keras salah masuk Captain/ResourceB saat lawan bukan di situ,
+        # atau salah balik masuk safezone sendiri saat HP masih sehat (>75%).
+        if me.entered_deadend_cell:
+            if me.entered_deadend_cell != opp.cell:
+                r_regulations -= 0.8
+            me.entered_deadend_cell = ""
+        if (
+            me.cell in ("Enter0", "Enter1")
+            and prev_me_cell not in ("Enter0", "Enter1")
+            and me.hp > 0.75 * me.max_hp
+        ):
+            r_regulations -= 0.8
+
+        # 3. Anti-Idle Shaping saat Out-of-Range / Cross-Cell (memecah tie STAND vs WALK saat SP < 50):
+        # Tidak berlaku saat dalam jangkauan melee, saat OOC healing (HP < 80%), saat stun/rest,
+        # atau saat menahan Mid (Crosslower) sementara lawan masih di dalam safezone-nya.
+        r_idle = 0.0
+        if opp.is_alive and not me.is_stunned and not me.is_resting:
+            in_melee = (
+                me.cell == opp.cell
+                and abs(me.x - opp.x) <= MELEE_RANGE_X
+                and abs(me.y - opp.y) <= MELEE_RANGE_Y
+            )
+            is_ooc_healing = (not me.in_combat) and (me.hp < 0.80 * me.max_hp)
+            holding_mid_vs_sz = (me.cell == "Crosslower") and (opp.cell in ("Enter0", "Enter1"))
+            if (not in_melee) and (not is_ooc_healing) and (not holding_mid_vs_sz):
+                if me_disp < 2.0:
+                    r_idle = -0.015
+
+        # 3b. Anti-Wall-Push / Solid-Corner-Push Penalty (100% objektif, nol batas strategi kiting):
+        # Jika bot memilih WALK/SPRINT tetapi gagal bergerak (disp < 2px) karena mendorong tembok atau
+        # blok isSolid sudut pintu, hukum -0.025 agar perilaku "tiba-tiba diam menabrak tembok" lenyap.
+        r_wall_push = 0.0
+        if me.attempted_move and me.cell == prev_me_cell and me_disp < 2.0 and not me.is_stunned and not me.is_resting:
+            r_wall_push = -0.025
+
+        return r_ehp + r_regulations + r_idle + r_wall_push
 
     # --------------------------------------------------------------------------
     # PHYSICS & COMBAT INTERNAL ENGINES
     # --------------------------------------------------------------------------
     def _process_movement(self, ent: Entity, act: ActionSpec) -> None:
         ent.used_sprint = False
+        ent.attempted_move = False
         sz_cell = "Enter0" if ent.team == 0 else "Enter1"
 
         # Safezone Resting: Jika berada di Safezone timnya dan HP < MaxHP, lakukan Rest otomatis (+15% HP, +15 MP, +25 SP / sec)
         if ent.cell == sz_cell and ent.is_alive and ent.hp < ent.max_hp:
             ent.is_resting = True
             ent.sprint_rem = 0.0
+            ent.is_moving = False
+            ent.move_speed = 0.0
+            ent.dest_x = ent.x
+            ent.dest_y = ent.y
             # Rest tick: 1.5% HP per 0.10s tick = 15% HP per second
             ent.hp = min(ent.max_hp, ent.hp + 0.15 * ent.max_hp * (self.DT / 1.0))
             ent.mp = min(ent.max_mp, ent.mp + 15.0 * (self.DT / 1.0))
@@ -782,36 +1087,82 @@ class BludrutBrawlEnv:
         else:
             ent.is_resting = False
 
-        if not ent.is_alive or ent.is_stunned or act.move_type == 0:
+        if not ent.is_alive:
             ent.sprint_rem = 0.0
+            ent.is_moving = False
+            ent.move_speed = 0.0
+            ent.dest_x = ent.x
+            ent.dest_y = ent.y
             return
 
-        target_x = float(np.clip(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX))
-        target_y = float(np.clip(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX))
-        dx = target_x - ent.x
-        dy = target_y - ent.y
+        # Committed Point-and-Click Movement (AQW Flash Physics):
+        # - Saat TIDAK stun: input STAND menghentikan gerak; WALK/SPRINT memperbarui tujuan (dest_x, dest_y).
+        # - Saat STUN: input diblokir, TETAPI karakter tetap meluncur menuju (dest_x, dest_y) terakhir!
+        if not ent.is_stunned:
+            if act.move_type == 0:
+                ent.sprint_rem = 0.0
+                ent.is_moving = False
+                ent.move_speed = 0.0
+                ent.dest_x = ent.x
+                ent.dest_y = ent.y
+                return
+
+            ent.attempted_move = True
+            target_x = float(np.clip(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX))
+            target_y = float(np.clip(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX))
+            dist_cmd = math.hypot(target_x - ent.x, target_y - ent.y)
+            if dist_cmd < 1e-4:
+                ent.sprint_rem = 0.0
+                ent.is_moving = False
+                ent.move_speed = 0.0
+                ent.dest_x = ent.x
+                ent.dest_y = ent.y
+                return
+
+            speed = BASE_SPEED_PX
+            if act.move_type == 2:  # SPRINT
+                if ent.sprint_rem > 0.0:
+                    speed *= SPRINT_MULT
+                    ent.used_sprint = True
+                elif ent.sp >= SP_SPRINT_COST:
+                    ent.sp -= SP_SPRINT_COST
+                    ent.sprint_rem = 1.0  # Telemetri AQW: 1x bayar 50 SP = status sprint (speed=24) selama 1.0 detik (~480 px)
+                    speed *= SPRINT_MULT
+                    ent.used_sprint = True
+            elif ent.sprint_rem > 0.0:
+                speed *= SPRINT_MULT
+
+            ent.dest_x = target_x
+            ent.dest_y = target_y
+            ent.move_speed = speed
+            ent.is_moving = True
+        else:
+            # Stunned: lanjutkan slide menuju dest terakhir jika sedang bergerak
+            if not ent.is_moving or ent.move_speed <= 0.0:
+                return
+
+        dx = ent.dest_x - ent.x
+        dy = ent.dest_y - ent.y
         dist = math.hypot(dx, dy)
-
         if dist < 1e-4:
-            ent.sprint_rem = 0.0
+            ent.is_moving = False
+            ent.move_speed = 0.0
             return
 
-        speed = BASE_SPEED_PX
-        if act.move_type == 2:  # SPRINT
-            if ent.sprint_rem > 0.0:
-                speed *= SPRINT_MULT
-                ent.used_sprint = True
-            elif ent.sp >= SP_SPRINT_COST:
-                ent.sp -= SP_SPRINT_COST
-                ent.sprint_rem = 1.0  # Telemetri AQW: 1x bayar 50 SP = status sprint (speed=24) selama 1.0 detik (~480 px)
-                speed *= SPRINT_MULT
-                ent.used_sprint = True
-        elif ent.sprint_rem > 0.0:
-            speed *= SPRINT_MULT
-
-        step_dist = min(dist, speed)
+        step_dist = min(dist, ent.move_speed)
         next_x = ent.x + (dx / dist) * step_dist
         next_y = ent.y + (dy / dist) * step_dist
+
+        # SWF Solid Corner Collision Check (asset_23 isSolid=true di sudut kiri-atas & kanan-atas):
+        # Persis seperti AQW Flash: jika langkah menabrak blok isSolid sudut (dan bukan sedang keluar darinya),
+        # karakter berhenti tepat di depan blok dan tidak bisa menembus samping ke pintu!
+        if not self._point_in_solid(ent.cell, ent.x, ent.y):
+            if self._seg_hits_solid(ent.cell, ent.x, ent.y, next_x, next_y):
+                ent.is_moving = False
+                ent.move_speed = 0.0
+                ent.dest_x = ent.x
+                ent.dest_y = ent.y
+                return
 
         # Door Crossing Check:
         # Stage 1: arena_colosseum=True, colosseum_doors=False -> doors dinonaktifkan ([])
@@ -826,17 +1177,23 @@ class BludrutBrawlEnv:
                 continue
 
             if _intersects_aabb(ent.x, ent.y, next_x, next_y, door):
-                # 1. Validasi Masuk Safezone Ilegal
+                # 1. Validasi Masuk Safezone Ilegal & Dead-End (Captain / ResourceB)
                 if door.target_cell in ("Enter0", "Enter1"):
                     if not ent.can_enter_sz:
                         # Masuk SZ saat duel masih aktif dikenai penalti setara 1 kematian (-10.0)
                         ent.illegal_sz_entered = True
+                elif door.target_cell in ("Captain0", "Captain1", "Resource0B", "Resource1B"):
+                    ent.entered_deadend_cell = door.target_cell
 
                 prev_cell = ent.cell
 
                 ent.cell = door.target_cell
                 ent.x = door.spawn_x
                 ent.y = door.spawn_y
+                ent.dest_x = ent.x
+                ent.dest_y = ent.y
+                ent.move_speed = 0.0
+                ent.is_moving = False
                 ent.sprint_rem = 0.0
 
                 if prev_cell in ("Enter0", "Enter1") and ent.cell not in ("Enter0", "Enter1"):
@@ -851,20 +1208,37 @@ class BludrutBrawlEnv:
 
         ent.x = float(np.clip(next_x, FLOOR_X_MIN, FLOOR_X_MAX))
         ent.y = float(np.clip(next_y, FLOOR_Y_MIN, FLOOR_Y_MAX))
+        if dist <= ent.move_speed + 1e-4:
+            ent.is_moving = False
+            ent.move_speed = 0.0
+
+    def _process_auto_attack(self, atk: Entity, tgt: Entity) -> Tuple[float, bool]:
+        """Auto Attack otomatis di background (base cd 2.0s * (1 - cdr), tanpa GCD)."""
+        if not atk.is_alive or not tgt.is_alive or atk.is_stunned or atk.cooldowns[1] > 0.0:
+            return 0.0, False
+        return self._execute_skill(atk, tgt, skill_idx=1, is_auto=True)
 
     def _process_combat(self, atk: Entity, tgt: Entity, combat_act: int) -> Tuple[float, bool]:
-        if not atk.is_alive or atk.is_stunned or combat_act < 1 or combat_act > 5:
+        """Eksekusi skill manual 1..4 (terpetakan ke profile index 2..5)."""
+        if not atk.is_alive or atk.is_stunned or combat_act < 1 or combat_act > 4:
+            return 0.0, False
+        skill_idx = combat_act + 1
+        return self._execute_skill(atk, tgt, skill_idx=skill_idx, is_auto=False)
+
+    def _execute_skill(self, atk: Entity, tgt: Entity, skill_idx: int, is_auto: bool) -> Tuple[float, bool]:
+        skill = atk.skills.get(skill_idx)
+        if not skill or atk.mp < skill.mana_cost or atk.cooldowns[skill_idx] > 0.0:
+            return 0.0, False
+        if not is_auto and atk.gcd_rem > 0.0:
             return 0.0, False
 
-        skill = atk.skills.get(combat_act)
-        if not skill or atk.mp < skill.mana_cost or atk.cooldowns[combat_act] > 0.0 or atk.gcd_rem > 0.0:
-            return 0.0, False
+        cd_mult = 1.0 - atk.cdr
 
         # Self-buff
         if skill.is_self_buff:
             atk.mp -= skill.mana_cost
-            atk.cooldowns[combat_act] = skill.cooldown
-            atk.gcd_rem = 1.5
+            atk.cooldowns[skill_idx] = skill.cooldown * cd_mult
+            atk.gcd_rem = max(0.75, 1.5 * cd_mult)
             if skill.applies_charge_crit:
                 atk.active_auras["Prepared Strike"] = ActiveAura(
                     name="Prepared Strike",
@@ -881,14 +1255,14 @@ class BludrutBrawlEnv:
             return 0.0, False
 
         atk.mp -= skill.mana_cost
-        atk.cooldowns[combat_act] = skill.cooldown
-        if combat_act > 1:
-            atk.gcd_rem = 1.5  # Auto Attack tidak memicu GCD
+        atk.cooldowns[skill_idx] = skill.cooldown * cd_mult
+        if not is_auto:
+            atk.gcd_rem = max(0.75, 1.5 * cd_mult)  # Auto Attack tidak memicu GCD
 
         # Check Prepared Strike charges ("Your next two auto attacks taken within 5 seconds
         # will be powerful critical hits which cannot be avoided.")
         prep = atk.active_auras.get("Prepared Strike")
-        if combat_act == 1 and prep and prep.duration_rem > 0.0 and prep.crit_charges > 0:
+        if is_auto and prep and prep.duration_rem > 0.0 and prep.crit_charges > 0:
             is_dodge = False
             is_crit = True
             prep.crit_charges -= 1

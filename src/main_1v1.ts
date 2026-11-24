@@ -33,28 +33,41 @@ let lastSentWalkX = -1;
 let lastSentWalkY = -1;
 let lastSentWalkSpeed = 0;
 let lastSentWalkTime = 0;
+let lastSentDoorCell = "";
+let lastSentDoorTime = 0;
 let lastSprintTime = 0;
+let lastStopSyncTime = 0;
 let lastLogTime = 0;
+let lastStandLogTime = 0;
 let lastLoggedReason = "";
 let currentCellTracker = "";
 
-// Door Collision & Fail-Safe State
+// Anti-Desync Tracking (tanpa movement lockout agar reaksi tetap instan)
+let desyncSuspectUntil = 0;
+let wasStunned = false;
+
+// Door Collision & Center-Retreat Fail-Safe State (350ms quick retreat)
 let doorStuckTimer = 0;
+let doorTrackX = -1;
+let doorTrackY = -1;
 let isUnstucking = false;
+let unstuckSent = false;
 let unstuckUntil = 0;
-let unstuckTargetX = 0;
-let unstuckTargetY = 0;
+let unstuckTargetX = 488;
+let unstuckTargetY = 385;
 
 // Pure Cooldown Tracking (Independen dari Target/Jarak di Flash)
 const SKILL_COOLDOWNS: Record<number, number> = {
+  0: 2000,   // AA Auto Attack (2.0s)
   1: 2000,   // S1 Decisive Strike (2.0s)
   2: 10000,  // S2 Imbalancing Strike (10.0s)
-  3: 12000,  // S3 Prepared Strike (12.0s)
-  4: 10000,  // S4 On Guard (10.0s)
+  3: 15000,  // S3 Prepared Strike (15.0s)
+  4: 30000,  // S4 On Guard (30.0s)
 };
 const GCD_MS = 1500;
 
 const lastSkillUseTs: Record<number, number> = {
+  0: 0,
   1: 0,
   2: 0,
   3: 0,
@@ -63,16 +76,38 @@ const lastSkillUseTs: Record<number, number> = {
 let lastGcdTs = 0;
 
 function isSkillCooldownReady(skillIndex: number, now: number): boolean {
+  let haste = 0.1327;
   try {
-    const actions = bot.flash.get<any[] | null>("world.actions.active");
-    if (Array.isArray(actions) && actions[skillIndex] && typeof actions[skillIndex].isOK === "boolean") {
-      return actions[skillIndex].isOK;
+    const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
+    if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
+      haste = Math.min(0.5, Math.max(0.0, rawHaste));
     }
   } catch (_) {}
 
-  const cd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
+  const effGcd = Math.max(750, GCD_MS * (1.0 - haste));
+  if (now - lastGcdTs < effGcd) {
+    return false;
+  }
+
+  let baseCd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
+  try {
+    const actions = bot.flash.get<any[] | null>("world.actions.active");
+    const act = Array.isArray(actions) ? actions[skillIndex] : null;
+    if (act) {
+      if (typeof act.cd === "number" && act.cd > 0) {
+        baseCd = act.cd;
+      }
+      const effCd = baseCd * (1.0 - haste);
+      // Cek Flash timestamp `ts` (ms sejak terakhir dipakai) bila valid
+      if (typeof act.ts === "number" && act.ts > 0 && now - act.ts < effCd) {
+        return false;
+      }
+    }
+  } catch (_) {}
+
+  const effCd = baseCd * (1.0 - haste);
   const lastUsed = lastSkillUseTs[skillIndex] ?? 0;
-  return now - lastUsed >= cd && now - lastGcdTs >= GCD_MS;
+  return now - lastUsed >= effCd;
 }
 
 function getCurrentTargetPlayerName(): string | null {
@@ -93,20 +128,29 @@ function getCurrentDoors(cell: string): readonly DoorTriggerArea[] {
 }
 
 /**
- * Eksekusi pergerakan continuous vector ke client Flash & server socket AQW
+ * Eksekusi pergerakan continuous vector ke client Flash & server socket AQW.
+ * Dilengkapi pelindung anti-desync tanpa membatasi kecepatan reaksi:
+ *  - Door Approach Commit Guard 400ms (stop spam mv ke pintu yang sama saat sedang meluncur masuk)
+ *  - Server-authoritative conservative SP check (cegah client speed=24 saat server SP<50)
  */
-function triggerMovement(x: number, y: number, isSprint: boolean, isStunned: boolean): boolean {
+function triggerMovement(
+  x: number,
+  y: number,
+  isSprint: boolean,
+  isStunned: boolean,
+  tracker: EntityTracker,
+  targetDoorCell?: string,
+  forceBypassDoorGuard: boolean = false
+): boolean {
   if (isStunned) {
-    lastSprintTime = 0;
-    try {
-      bot.flash.callGameFunction("world.myAvatar.pMC.stopWalking");
-    } catch (_) {}
+    // Saat stun, jangan kirim paket mv baru dan jangan cancel committed slide (stun-sliding)
     return false;
   }
 
   const now = Date.now();
   const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
-  const currentSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP") ?? 100;
+  const inCombat = Boolean(bot.player.inCombat);
+  const safeSp = tracker.getSafeSelfSp(inCombat);
 
   const intX = Math.round(x);
   const intY = Math.round(y);
@@ -114,27 +158,55 @@ function triggerMovement(x: number, y: number, isSprint: boolean, isStunned: boo
   const targetDist = Math.hypot(intX - lastSentWalkX, intY - lastSentWalkY);
   const currentCell = bot.player.cell;
 
-  // 1. Sprint Commitment Lock (400ms):
-  // Satu paket sprint (%mv%...%24%) di AQW berbiaya 50 SP untuk durasi tween ~1.0 detik (speed=24).
-  // Jangan menginterupsi sprint yang baru diluncurkan dengan paket baru setiap 100ms agar server
-  // tidak memotong SP berulang kali dan interpolasi speed=24 tidak terputus menjadi speed=8.
-  if (isMoving && currentCell === lastSentWalkCell && now - lastSprintTime < 400 && targetDist < 180) {
+  // 0. Door Approach Commit Guard (400ms):
+  // Jika sudah sedang berjalan menuju pintu yang sama dalam 400ms terakhir, jangan spam
+  // paket %mv% baru di border pintu. Jika model berubah pikiran (vektor tidak lagi menuju
+  // pintu itu), guard tidak aktif -> belok/dodge tetap instan 0ms!
+  if (
+    !forceBypassDoorGuard &&
+    targetDoorCell &&
+    isMoving &&
+    currentCell === lastSentWalkCell &&
+    lastSentDoorCell === targetDoorCell &&
+    now - lastSentDoorTime < 400
+  ) {
     return false;
   }
 
-  // 2. Penegakan biaya sprint 50 SP & jarak minimum sprint (>= 100px agar tidak membuang 50 SP untuk langkah pendek)
-  const canReallySprint = isSprint && currentSp >= AQW_SPRINT_STAMINA_COST && distFromSelf >= 100;
+  // 1. Sprint Commitment Lock (450ms):
+  // Jangan memutus tween sprint (speed=24) yang baru saja dimulai agar tidak desync.
+  if (
+    !forceBypassDoorGuard &&
+    isMoving &&
+    currentCell === lastSentWalkCell &&
+    now - lastSprintTime < 450 &&
+    targetDist < 200
+  ) {
+    return false;
+  }
+
+  // 2. Penegakan SP Sprint Server-Safe (cegah Desync Cause #3: client speed=24 vs server speed=8)
+  // Saat in-combat butuh margin 55 SP (atau 50 SP saat OOC), serta jeda minimum 1500ms antar sprint
+  // kecuali SP benar-benar penuh (>=95).
+  const spMargin = inCombat ? AQW_SPRINT_STAMINA_COST + 5 : AQW_SPRINT_STAMINA_COST;
+  const sprintCooldownOk = now - lastSprintTime >= 1500 || safeSp >= 95;
+  const canReallySprint =
+    !forceBypassDoorGuard &&
+    isSprint &&
+    sprintCooldownOk &&
+    safeSp >= spMargin &&
+    distFromSelf >= 110;
   const targetSpeed = canReallySprint ? AQW_SPRINT_WALK_SPEED : AQW_DEFAULT_WALK_SPEED;
 
   const sameDestination = currentCell === lastSentWalkCell && targetDist < 35;
   const sameSpeed = targetSpeed === lastSentWalkSpeed;
 
-  if (sameDestination && sameSpeed) {
+  if (!forceBypassDoorGuard && sameDestination && sameSpeed) {
     if (isMoving) return false;
     if (now - lastSentWalkTime < 250) return false;
   }
 
-  if (now - lastSentWalkTime < 120 && targetDist < 45) {
+  if (!forceBypassDoorGuard && now - lastSentWalkTime < 120 && targetDist < 45) {
     return false;
   }
 
@@ -143,6 +215,12 @@ function triggerMovement(x: number, y: number, isSprint: boolean, isStunned: boo
   lastSentWalkY = intY;
   lastSentWalkSpeed = targetSpeed;
   lastSentWalkTime = now;
+  if (targetDoorCell && !forceBypassDoorGuard) {
+    lastSentDoorCell = targetDoorCell;
+    lastSentDoorTime = now;
+  } else {
+    lastSentDoorCell = "";
+  }
 
   const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
   try {
@@ -151,21 +229,68 @@ function triggerMovement(x: number, y: number, isSprint: boolean, isStunned: boo
 
   if (canReallySprint) {
     lastSprintTime = now;
-    // Kurangi SP lokal secara optimis (-50 SP) sebagaimana native Flash shift-click,
-    // agar client tidak mengirim 18 paket sprint beruntun sebelum tick ct server (6 detik) tiba.
+    tracker.recordLocalSprintSpend();
     try {
-      bot.flash.set("world.myAvatar.dataLeaf.intSP", Math.max(0, currentSp - AQW_SPRINT_STAMINA_COST));
+      const flashSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP") ?? safeSp;
+      bot.flash.set("world.myAvatar.dataLeaf.intSP", Math.max(0, flashSp - AQW_SPRINT_STAMINA_COST));
     } catch (_) {}
     bot.flash.set("world.justRan", true);
     bot.flash.set("world.rootClass.pDash", false);
-    bot.player.walkTo(intX, intY, AQW_SPRINT_WALK_SPEED);
   } else {
     bot.flash.set("world.justRan", false);
     bot.flash.set("world.rootClass.pDash", false);
-    bot.player.walkTo(intX, intY, AQW_DEFAULT_WALK_SPEED);
   }
 
+  // Non-blocking native Flash walkTo (< 1ms) — JANGAN pakai bot.player.walkTo() yang blocking ~1000ms!
+  try {
+    bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", intX, intY, targetSpeed);
+  } catch (_) {}
+
   return true;
+}
+
+/**
+ * Menghentikan gerak secara tersinkronisasi antara client Flash dan server AQW
+ * (JANGAN panggil pMC.stopWalking() lokal saja karena server akan terus berjalan ke titik lama -> desync!).
+ */
+function syncStopAtCurrentPos(isStunned: boolean): void {
+  const now = Date.now();
+  if (isStunned) return;
+  if (now - lastSprintTime < 300) return;
+  // Jangan potong langkah saat sedang meluncur masuk pintu (400ms)
+  if (lastSentDoorCell && now - lastSentDoorTime < 400) return;
+  if (now - lastStopSyncTime < 250) return;
+
+  const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
+  if (!isMoving) return;
+
+  const curX = Math.round(
+    Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, bot.player.x))
+  );
+  const curY = Math.round(
+    Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, bot.player.y))
+  );
+  // Jika sudah sangat dekat tujuan terakhir, biarkan tween selesai alami tanpa paket ekstra
+  if (
+    bot.player.cell === lastSentWalkCell &&
+    Math.hypot(curX - lastSentWalkX, curY - lastSentWalkY) < 40
+  ) {
+    return;
+  }
+
+  lastStopSyncTime = now;
+  lastSentWalkCell = bot.player.cell;
+  lastSentWalkX = curX;
+  lastSentWalkY = curY;
+  lastSentWalkSpeed = AQW_DEFAULT_WALK_SPEED;
+  lastSentWalkTime = now;
+  lastSentDoorCell = "";
+
+  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  try {
+    bot.send.packet(`%xt%zm%mv%${curRoom}%${curX}%${curY}%${AQW_DEFAULT_WALK_SPEED}%`, "String");
+    bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", curX, curY, AQW_DEFAULT_WALK_SPEED);
+  } catch (_) {}
 }
 
 /**
@@ -173,11 +298,18 @@ function triggerMovement(x: number, y: number, isSprint: boolean, isStunned: boo
  */
 function executeDecision(
   decision: CombatDecision,
-  isStunned: boolean
+  isStunned: boolean,
+  tracker: EntityTracker
 ): void {
   const now = Date.now();
   const movement = decision.movement;
   const combatAction = decision.combatAction;
+
+  // Deteksi akhir stun -> tanpa lockout gerak, cukup tandai potensi desync pintu
+  if (wasStunned && !isStunned) {
+    desyncSuspectUntil = now + 6000;
+  }
+  wasStunned = isStunned;
 
   // 1. Target Synchronization
   const currentTargetName = getCurrentTargetPlayerName();
@@ -191,47 +323,103 @@ function executeDecision(
   let execY = movement.targetY;
   const doors = getCurrentDoors(bot.player.cell);
 
-  // 2. Hardware / Flash Door Un-Stuck Fail-Safe
+  // 2. Quick 350ms Vertical/Inward DoorSync Fail-Safe (Fix AQW Client-Server Door Desync)
   const insideAnyDoor = doors.some(
     (d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax
   );
+  const nearTargetDoor = Boolean(
+    movement.targetCell &&
+      movement.type !== "STAND" &&
+      doors.some((d) => {
+        if (d.targetCell !== movement.targetCell) return false;
+        const clampedX = Math.min(d.xMax, Math.max(d.xMin, bot.player.x));
+        const clampedY = Math.min(d.yMax, Math.max(d.yMin, bot.player.y));
+        return Math.hypot(bot.player.x - clampedX, bot.player.y - clampedY) <= 130;
+      })
+  );
+  const nearDoorBorder = insideAnyDoor || nearTargetDoor;
 
-  if (insideAnyDoor && movement.type !== "STAND") {
+  if (nearDoorBorder && !isStunned && !isUnstucking) {
     if (doorStuckTimer === 0) {
       doorStuckTimer = now;
-    } else if (now - doorStuckTimer >= 1200 && !isUnstucking) {
-      isUnstucking = true;
-      unstuckUntil = now + 350;
-      unstuckTargetX = bot.player.x > 500 ? Math.max(120, bot.player.x - 120) : Math.min(840, bot.player.x + 120);
-      unstuckTargetY = bot.player.y;
-      bot.log(`[DoorSync] Re-sync di border pintu. Mundur ke (${unstuckTargetX}, ${unstuckTargetY})...`);
+      doorTrackX = bot.player.x;
+      doorTrackY = bot.player.y;
+    } else {
+      const movedSinceTrack = Math.hypot(bot.player.x - doorTrackX, bot.player.y - doorTrackY);
+      // Jika karakter masih bergerak normal menuju pintu (belum di dalam area pintu), reset timer
+      if (!insideAnyDoor && movedSinceTrack > 35) {
+        doorStuckTimer = now;
+        doorTrackX = bot.player.x;
+        doorTrackY = bot.player.y;
+      } else {
+        const stuckThresholdMs = now < desyncSuspectUntil ? 650 : 950;
+        if (now - doorStuckTimer >= stuckThresholdMs) {
+          isUnstucking = true;
+          unstuckSent = false;
+          unstuckUntil = now + 350; // Mundur cepat 350ms tegak lurus keluar dari AABB pintu
+
+          // Cari pintu terdekat/target agar mundur tepat di depan PUSAT pintu (bukan mojok di pinggir x=120 / x=865)
+          const stuckDoor =
+            doors.find((d) => d.targetCell === movement.targetCell) ??
+            doors.find(
+              (d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax
+            );
+          const doorCenterX = stuckDoor
+            ? stuckDoor.yMin >= 450
+              ? Math.round(Math.min(760, Math.max(200, bot.player.x)))
+              : Math.round(0.5 * (stuckDoor.xMin + stuckDoor.xMax))
+            : Math.round(Math.min(820, Math.max(140, bot.player.x + (bot.player.x > 488 ? -30 : 30))));
+
+          if (bot.player.y <= 315) {
+            unstuckTargetX = doorCenterX;
+            unstuckTargetY = 355;
+          } else if (bot.player.y >= 445) {
+            unstuckTargetX = doorCenterX;
+            unstuckTargetY = 415;
+          } else {
+            unstuckTargetX = doorCenterX;
+            unstuckTargetY = 380;
+          }
+
+          lastSentDoorCell = "";
+          lastSentWalkX = -1;
+          lastSentWalkY = -1;
+          bot.log(
+            `[DoorSync] Desync pintu terdeteksi di (${Math.round(bot.player.x)}, ${Math.round(bot.player.y)}). Mundur 350ms ke (${unstuckTargetX}, ${unstuckTargetY})...`
+          );
+        }
+      }
     }
-  } else {
+  } else if (!isUnstucking) {
     doorStuckTimer = 0;
   }
 
+  let execMoveType = movement.type;
+  let forceBypassDoorGuard = false;
+  let skipMoveThisTick = false;
   if (isUnstucking) {
     if (now < unstuckUntil) {
-      execX = unstuckTargetX;
-      execY = unstuckTargetY;
+      if (!unstuckSent) {
+        execX = unstuckTargetX;
+        execY = unstuckTargetY;
+        execMoveType = "WALK"; // WAJIB WALK (speed=8), JANGAN SPRINT saat resync!
+        forceBypassDoorGuard = true;
+        unstuckSent = true;
+      } else {
+        // Sudah kirim 1 paket mundur bersih -> biarkan tween 350ms jalan tanpa spam paket ulang
+        skipMoveThisTick = true;
+      }
     } else {
       isUnstucking = false;
+      unstuckSent = false;
       doorStuckTimer = 0;
+      lastSentDoorCell = "";
+      lastSentWalkX = -1;
+      lastSentWalkY = -1;
     }
   }
 
-  // 4. Movement Execution (Continuous point pilihan model)
-  if (movement.type !== "STAND") {
-    triggerMovement(execX, execY, movement.type === "SPRINT", isStunned);
-  } else {
-    if (now - lastSprintTime >= 200 && bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove")) {
-      try {
-        bot.flash.callGameFunction("world.myAvatar.pMC.stopWalking");
-      } catch (_) {}
-    }
-  }
-
-  // 5. Combat Execution (Discrete action head)
+  // 4. Combat Execution FIRST (sebelum movement agar skill tidak telat jika target bergerak)
   switch (combatAction) {
     case "NONE":
       break;
@@ -241,7 +429,10 @@ function executeDecision(
 
       if (desiredTarget && (!bot.player.hasTarget || currentTarget !== desiredTarget)) {
         bot.combat.attackPlayer(decision.targetName!);
+      } else {
+        bot.skills.useSkill(0);
       }
+      lastSkillUseTs[0] = now;
       break;
     case "USE_SKILL_1":
       bot.skills.useSkill(1);
@@ -265,7 +456,24 @@ function executeDecision(
       break;
   }
 
-  // 6. Telemetry Logger
+  // 5. Movement Execution (Non-blocking Flash walkTo + server %mv%)
+  if (!skipMoveThisTick) {
+    if (execMoveType !== "STAND") {
+      triggerMovement(
+        execX,
+        execY,
+        execMoveType === "SPRINT",
+        isStunned,
+        tracker,
+        isUnstucking ? undefined : movement.targetCell,
+        forceBypassDoorGuard
+      );
+    } else if (!isStunned) {
+      syncStopAtCurrentPos(isStunned);
+    }
+  }
+
+  // 6. Telemetry Logger (termasuk STAND out-of-range setiap 2 detik agar tidak ada blind gap)
   if (combatAction !== "NONE" || movement.type !== "STAND") {
     const logKey = `${combatAction}|${movement.type}|${decision.targetName ?? ""}`;
     if (logKey !== lastLoggedReason || now - lastLogTime >= 1000) {
@@ -273,6 +481,10 @@ function executeDecision(
       lastLogTime = now;
       bot.log(`[1v1 Pure RL] ${decision.reason}`);
     }
+  } else if (now - lastStandLogTime >= 2000) {
+    lastStandLogTime = now;
+    const safeSp = tracker.getSafeSelfSp(Boolean(bot.player.inCombat));
+    bot.log(`[1v1 Pure RL] ${decision.reason} | SafeSP:${Math.round(safeSp)}${isStunned ? " [STUNNED]" : ""}`);
   }
 }
 
@@ -397,6 +609,8 @@ export default async function main(): Promise<void> {
         lastSentWalkCell = "";
         lastSentWalkX = -1;
         lastSentWalkY = -1;
+        lastSentDoorCell = "";
+        lastSentDoorTime = 0;
         lastSprintTime = 0;
         currentCellTracker = curCell;
         doorStuckTimer = 0;
@@ -467,7 +681,7 @@ export default async function main(): Promise<void> {
         isResting = false;
       }
 
-      // E. Status Kesiapan Skill Murni [S1..S4] (Independen dari Target/Range)
+      // E. Status Kesiapan Skill Murni [S1..S4] (AA berjalan otomatis saat target engaged)
       const skillsReady = [
         isSkillCooldownReady(1, now) ? 1.0 : 0.0,
         isSkillCooldownReady(2, now) ? 1.0 : 0.0,
@@ -475,18 +689,19 @@ export default async function main(): Promise<void> {
         isSkillCooldownReady(4, now) ? 1.0 : 0.0,
       ];
 
-      // F. Pure RL Forward Inference
+      // F. Pure RL Forward Inference (Deterministic)
       const decision = inferBattleWarriorDecision(
         tracker,
         session,
         skillsReady,
         bot.player.inCombat,
-        oocTimer
+        oocTimer,
+        { deterministic: true }
       );
 
       // G. Eksekusi Fisik Murni Tanpa Override Koordinat
       const selfEntity = tracker.getSelf();
-      executeDecision(decision, selfEntity.isStunned);
+      executeDecision(decision, selfEntity.isStunned, tracker);
 
       bot.sleep(100); // 10 Hz cycle tick
     }

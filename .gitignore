@@ -44,6 +44,7 @@ venv/
 checkpoints/
 wandb/
 runs/
+sim/weights/*/
 *.onnx
 *.pt
 *.pth

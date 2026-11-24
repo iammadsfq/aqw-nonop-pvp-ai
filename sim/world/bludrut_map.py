@@ -77,75 +77,125 @@ class DoorTrigger:
         return (self.x_min <= px <= self.x_max) and (self.y_min <= py <= self.y_max)
 
 
+@dataclass(frozen=True)
+class SolidBox:
+    """Collider solid asli dari bludrutbrawl_r1.swf (asset_23 / isSolid=true)."""
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+
+
+# Padding hitbox avatar AQW Flash (~18px horizontal, ~4px vertikal) terverifikasi dari telemetri live:
+# Left wall 14.3+18 -> ~35, Right wall 949.1-18 -> ~930, Top-Left 101.3+18 -> ~120, Top-Right 883.1-18 -> ~865
+AVATAR_SOLID_PAD_X = 18.0
+AVATAR_SOLID_PAD_Y = 4.0
+
+_STD_TOP_SOLIDS: Tuple[SolidBox, ...] = (
+    SolidBox(-102.2, 101.3, 244.9, 308.0),   # Sudut kiri-atas (di samping luar pintu kiri)
+    SolidBox(883.1, 1082.7, 244.9, 308.0),   # Sudut kanan-atas (di samping luar pintu kanan)
+)
+
+# Per-room isSolid top-corner blocks (persis 0.1px dari bludrutbrawl_r1_decompressed.swf)
+ROOM_SOLIDS: Dict[str, Tuple[SolidBox, ...]] = {
+    "Enter0": (
+        SolidBox(-33.2, 170.3, 235.6, 298.6),
+        SolidBox(883.1, 1082.7, 244.9, 308.0),
+    ),
+    "Enter1": (
+        SolidBox(-102.2, 101.3, 244.9, 308.0),
+        SolidBox(809.1, 1008.7, 244.9, 308.0),
+    ),
+    "Morale1C": (
+        SolidBox(-102.2, 101.3, 244.9, 308.0),
+        SolidBox(859.1, 1058.7, 244.9, 308.0),
+    ),
+    "Morale0C": _STD_TOP_SOLIDS,
+    "Morale0B": _STD_TOP_SOLIDS,
+    "Morale0A": _STD_TOP_SOLIDS,
+    "Captain0": _STD_TOP_SOLIDS,
+    "Resource0B": _STD_TOP_SOLIDS,
+    "Resource0A": _STD_TOP_SOLIDS,
+    "Crosslower": _STD_TOP_SOLIDS,
+    "Crossupper": _STD_TOP_SOLIDS,
+    "Resource1A": _STD_TOP_SOLIDS,
+    "Resource1B": _STD_TOP_SOLIDS,
+    "Morale1A": _STD_TOP_SOLIDS,
+    "Morale1B": _STD_TOP_SOLIDS,
+    "Captain1": _STD_TOP_SOLIDS,
+}
+
+
+# Koordinat pintu Plate_28 presisi 0.1px dari bludrutbrawl_r1_decompressed.swf
 ROOM_DOORS: Dict[str, List[DoorTrigger]] = {
     # --- BLUE SIDE ---
     "Enter0": [
-        DoorTrigger("Morale0C", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Morale0C", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Morale0C": [
-        DoorTrigger("Enter0", "Right", 120.0, 220.0, 255.0, 300.0, SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"]),
-        DoorTrigger("Morale0B", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
-        DoorTrigger("Captain0", "Top", 401.0, 573.0, 275.0, 300.0, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"])
+        DoorTrigger("Enter0", "Right", 101.3, 218.9, 249.1, 296.8, SAFEZONE_SPAWN["Enter0"]["x"], SAFEZONE_SPAWN["Enter0"]["y"]),
+        DoorTrigger("Morale0B", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
+        DoorTrigger("Captain0", "Top", 400.3, 573.2, 237.8, 276.7, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"])
     ],
     "Morale0B": [
-        DoorTrigger("Morale0C", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Morale0A", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Morale0C", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Morale0A", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Morale0A": [
-        DoorTrigger("Morale0B", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Crosslower", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Morale0B", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Crosslower", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Captain0": [
-        DoorTrigger("Morale0C", "Bottom", 35.0, 930.0, 455.0, 500.0, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
+        DoorTrigger("Morale0C", "Bottom", 0.0, 960.8, 457.0, 504.7, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
     ],
 
     # --- TOP ROW (RESOURCES) ---
     "Resource0B": [
-        DoorTrigger("Resource0A", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Resource0A", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Resource0A": [
-        DoorTrigger("Resource0B", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Crossupper", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Resource0B", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Crossupper", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
 
     # --- CENTER CROSS ---
     "Crosslower": [
-        DoorTrigger("Morale0A", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Morale1A", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
-        DoorTrigger("Crossupper", "Top", 430.0, 545.0, 255.0, 300.0, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"])
+        DoorTrigger("Morale0A", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Morale1A", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
+        DoorTrigger("Crossupper", "Top", 428.6, 546.2, 250.9, 298.7, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"])
     ],
     "Crossupper": [
-        DoorTrigger("Resource0A", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Resource1A", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
-        DoorTrigger("Crosslower", "Bottom", 35.0, 930.0, 465.0, 500.0, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
+        DoorTrigger("Resource0A", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Resource1A", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"]),
+        DoorTrigger("Crosslower", "Bottom", -0.5, 960.3, 462.9, 510.7, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
     ],
 
     # --- RED SIDE ---
     "Resource1A": [
-        DoorTrigger("Crossupper", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Resource1B", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Crossupper", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Resource1B", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Resource1B": [
-        DoorTrigger("Resource1A", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
+        DoorTrigger("Resource1A", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
     ],
     "Morale1A": [
-        DoorTrigger("Crosslower", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Morale1B", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Crosslower", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Morale1B", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Morale1B": [
-        DoorTrigger("Morale1A", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Morale1C", "Left", 765.0, 865.0, 255.0, 300.0, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
+        DoorTrigger("Morale1A", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Morale1C", "Left", 763.6, 881.2, 250.9, 298.7, SPAWN_COORDS["Left"]["x"], SPAWN_COORDS["Left"]["y"])
     ],
     "Morale1C": [
-        DoorTrigger("Morale1B", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
-        DoorTrigger("Captain1", "Top", 401.0, 573.0, 275.0, 300.0, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"]),
-        DoorTrigger("Enter1", "Left", 765.0, 865.0, 255.0, 300.0, SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
+        DoorTrigger("Morale1B", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"]),
+        DoorTrigger("Captain1", "Top", 400.3, 573.2, 237.8, 276.7, SPAWN_COORDS["Top"]["x"], SPAWN_COORDS["Top"]["y"]),
+        DoorTrigger("Enter1", "Left", 744.6, 862.1, 249.1, 296.8, SAFEZONE_SPAWN["Enter1"]["x"], SAFEZONE_SPAWN["Enter1"]["y"])
     ],
     "Captain1": [
-        DoorTrigger("Morale1C", "Bottom", 35.0, 930.0, 455.0, 500.0, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
+        DoorTrigger("Morale1C", "Bottom", 0.0, 960.8, 457.0, 504.7, SPAWN_COORDS["Bottom"]["x"], SPAWN_COORDS["Bottom"]["y"])
     ],
     "Enter1": [
-        DoorTrigger("Morale1C", "Right", 120.0, 220.0, 255.0, 300.0, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
+        DoorTrigger("Morale1C", "Right", 103.6, 221.2, 250.9, 298.7, SPAWN_COORDS["Right"]["x"], SPAWN_COORDS["Right"]["y"])
     ]
 }
 

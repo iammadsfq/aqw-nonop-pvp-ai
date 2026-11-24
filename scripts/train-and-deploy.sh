@@ -47,25 +47,19 @@ MATCHES=500
 KILLS=10
 MAX_TIME=1200.0
 UPDATES=15000
-ENVS=16
+ENVS=32
 ROLLOUT_STEPS=128
 CHUNK_LEN=16
 LR="3e-4"
-GAMMA="0.99"
-ENT_COEF="0.01"
+GAMMA="0.995"
+ENT_COEF="0.015"
 SEED=0
 OUTPUT_NAME="out_v1"
 RUN_LOCAL=0
 COLOSSEUM=0
 COLOSSEUM_DOORS=0
 STAGE=0
-WARMSTART_FILE="sim/weights/stage1_colosseum_multi_kiter/bludrut_ppo_warrior.pt"
-if [ ! -f "$WARMSTART_FILE" ]; then
-  WARMSTART_FILE="sim/weights/stage1_colosseum_pure/bludrut_ppo_warrior.pt"
-fi
-if [ ! -f "$WARMSTART_FILE" ]; then
-  WARMSTART_FILE="sim/weights/imitation_warrior_base.pt"
-fi
+WARMSTART_FILE=""
 
 usage() {
   sed -n '2,37p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -136,8 +130,13 @@ fi
 OUTPUT_DIR="sim/weights/$OUTPUT_NAME"
 mkdir -p "$OUTPUT_DIR"
 
-if [ "$COLOSSEUM" -eq 1 ] && [ "$MAX_TIME" = "1200.0" ]; then
-  MAX_TIME="300.0"
+if [ "$COLOSSEUM" -eq 1 ]; then
+  if [ "$MAX_TIME" = "1200.0" ] || [ "$MAX_TIME" = "300.0" ]; then
+    MAX_TIME="90.0"
+  fi
+  if [ "$KILLS" -eq 10 ]; then
+    KILLS=1
+  fi
 fi
 
 if [ "$COLOSSEUM" -eq 1 ] && [ "$COLOSSEUM_DOORS" -eq 1 ]; then
@@ -176,7 +175,10 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
   if [ "$STAGE" -gt 0 ]; then
     LOCAL_EXTRA_ARGS+=(--stage "$STAGE")
   fi
-  "$PYTHON_BIN" sim/train_kaggle_bundle.py \
+  if [ -n "$WARMSTART_FILE" ]; then
+    LOCAL_EXTRA_ARGS+=(--warmstart "$WARMSTART_FILE")
+  fi
+  "$PYTHON_BIN" -u sim/train_kaggle_bundle.py \
     --matches "$MATCHES" \
     --kills "$KILLS" \
     --max-time "$MAX_TIME" \
@@ -191,6 +193,8 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     "${LOCAL_EXTRA_ARGS[@]}"
   cp -f sim/weights/weights.ts "$OUTPUT_DIR/weights.ts"
   cp -f sim/weights/bludrut_ppo_warrior.pt "$OUTPUT_DIR/bludrut_ppo_warrior.pt"
+  [ -f sim/weights/bludrut_ppo_warrior_best.pt ] && cp -f sim/weights/bludrut_ppo_warrior_best.pt "$OUTPUT_DIR/bludrut_ppo_warrior_best.pt"
+  [ -f sim/weights/bludrut_ppo_warrior_ckpt.pt ] && cp -f sim/weights/bludrut_ppo_warrior_ckpt.pt "$OUTPUT_DIR/bludrut_ppo_warrior_ckpt.pt"
 else
   if [ -x ".venv/bin/kaggle" ]; then
     KAGGLE_BIN=".venv/bin/kaggle"
@@ -255,12 +259,12 @@ train_src = "\n".join(train_lines[train_start:])
 
 import base64
 
-warmstart_pt = pathlib.Path(warmstart_path_str)
-if warmstart_pt.exists():
+warmstart_pt = pathlib.Path(warmstart_path_str) if warmstart_path_str else None
+if warmstart_pt is not None and warmstart_pt.is_file():
     warmstart_b64 = base64.b64encode(warmstart_pt.read_bytes()).decode("ascii")
     print(f"[✓] Embedded warm-start weights from {warmstart_pt} ({len(warmstart_b64):,} chars base64)")
 else:
-    print(f"[!] Warm-start file {warmstart_pt} not found, starting from scratch")
+    print("[✓] No warm-start file specified — starting clean from scratch (Orthogonal Init)")
     warmstart_b64 = ""
 
 bundle = f'''#!/usr/bin/env python3
@@ -285,7 +289,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -348,10 +352,10 @@ PYEOF
     STATUS_OUTPUT=$("$KAGGLE_BIN" kernels status "$KERNEL_SLUG" 2>&1 || true)
     echo "[$(date '+%H:%M:%S')] $STATUS_OUTPUT"
 
-    if echo "$STATUS_OUTPUT" | grep -qi "complete"; then
+    if echo "$STATUS_OUTPUT" | grep -qi "KernelWorkerStatus.COMPLETE"; then
       echo "✅ Training selesai!"
       break
-    elif echo "$STATUS_OUTPUT" | grep -qi "error"; then
+    elif echo "$STATUS_OUTPUT" | grep -qi "KernelWorkerStatus.ERROR"; then
       echo "❌ Training GAGAL di Kaggle! Mengambil log error..."
       "$KAGGLE_BIN" kernels output "$KERNEL_SLUG" -p "$OUTPUT_DIR" || true
       rm -rf "$STAGE_DIR"

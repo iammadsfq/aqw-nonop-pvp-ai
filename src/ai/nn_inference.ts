@@ -1,7 +1,7 @@
 /**
  * @file nn_inference.ts
- * @description Pure RL Multi-Head Neural Network Inference Engine (Pure TypeScript Math).
- * Zero NPM dependencies — Fully native Turu runtime execution.
+ * @description Pure RL Entity-Set Multi-Head Discrete Neural Network Inference Engine (Pure TypeScript Math).
+ * Zero NPM dependencies — Fully native Turu runtime execution (Siap 1v1 -> 2v2 -> 3v3).
  */
 
 import { ROOM_DOORS, WALK_BOUNDS } from "../config/constants";
@@ -16,7 +16,14 @@ import type {
 
 export const MAX_DISP_PX = 300.0;
 const RNN_HIDDEN_DIM = 128;
-const COORD_STD = (WEIGHTS["coord_logstd"] as number[]).map(Math.exp);
+const NUM_MOVE_DIRS = 16;
+const MOVE_DIST_PX = [45.0, 120.0, 250.0, 450.0];
+const DIR_DX = Array.from({ length: NUM_MOVE_DIRS }, (_, k) =>
+  Math.cos((2.0 * Math.PI * k) / NUM_MOVE_DIRS)
+);
+const DIR_DY = Array.from({ length: NUM_MOVE_DIRS }, (_, k) =>
+  Math.sin((2.0 * Math.PI * k) / NUM_MOVE_DIRS)
+);
 
 // Gunakan Float32Array<any> agar kompatibel dengan ArrayBuffer maupun SharedArrayBuffer
 let activeHiddenState: Float32Array<any> = new Float32Array(RNN_HIDDEN_DIM);
@@ -208,7 +215,7 @@ export interface InferenceOptions {
 }
 
 /**
- * Inferensi Pure RL Multi-Head: Forward pass linear murni via bobot TypeScript
+ * Inferensi Pure RL Entity-Set Multi-Head Diskret (1v1 -> 2v2 -> 3v3)
  */
 export function inferBattleWarriorDecision(
   tracker: EntityTracker,
@@ -224,25 +231,43 @@ export function inferBattleWarriorDecision(
 
   const w = WEIGHTS;
 
-  // 1. Ekstraksi Observasi Kanonikal 30-dim
+  // 1. Ekstraksi Observasi Kanonikal 40-dim (25 self + N*15 entities)
   const obs = buildEntityObservation(tracker, skillsReady, inCombat, outOfCombatTimer);
+  const expectedSelfDim: number = w["self_encoder.0.weight"]?.[0]?.length ?? 25;
 
-  // 2. Forward Pass: Self Encoder (0..16)
-  const selfInput = obs.subarray(0, 17);
+  // 2. Forward Pass: Self Encoder (0..expectedSelfDim-1; backwards-compatible dgn bobot 17-dim)
+  const selfInput = obs.subarray(0, expectedSelfDim);
   let selfFeat = linear(selfInput, w["self_encoder.0.weight"], w["self_encoder.0.bias"]);
   selfFeat = layerNorm(selfFeat, w["self_encoder.1.weight"], w["self_encoder.1.bias"]);
   selfFeat = tanhAct(selfFeat);
 
-  // 3. Forward Pass: Opponent Encoder (17..29)
-  const oppInput = obs.subarray(17, 30);
-  let oppFeat = linear(oppInput, w["opp_encoder.0.weight"], w["opp_encoder.0.bias"]);
-  oppFeat = layerNorm(oppFeat, w["opp_encoder.1.weight"], w["opp_encoder.1.bias"]);
-  oppFeat = tanhAct(oppFeat);
+  // 3. Forward Pass: Shared Entity Encoder + Masked Mean Pooling (order-invariant)
+  const entOffset = 25;
+  const nEnt = Math.floor((obs.length - entOffset) / 15);
+  const entPooled = new Float32Array(64);
+  let validCount = 0.0;
+  for (let e = 0; e < nEnt; e++) {
+    const start = entOffset + e * 15;
+    const isValid = Math.min(1.0, Math.max(0.0, obs[start]!));
+    if (isValid <= 0.0) continue;
+    const entInput = obs.subarray(start, start + 15);
+    let entFeat = linear(entInput, w["entity_encoder.0.weight"], w["entity_encoder.0.bias"]);
+    entFeat = layerNorm(entFeat, w["entity_encoder.1.weight"], w["entity_encoder.1.bias"]);
+    entFeat = tanhAct(entFeat);
+    for (let j = 0; j < 64; j++) {
+      entPooled[j] = entPooled[j]! + entFeat[j]! * isValid;
+    }
+    validCount += isValid;
+  }
+  const denom = Math.max(1.0, validCount);
+  for (let j = 0; j < 64; j++) {
+    entPooled[j] = entPooled[j]! / denom;
+  }
 
   // 4. Fusion Layer (128 -> 128)
   const fusedInput = new Float32Array(128);
   fusedInput.set(selfFeat, 0);
-  fusedInput.set(oppFeat, 64);
+  fusedInput.set(entPooled, 64);
   let fused = linear(fusedInput, w["fusion.0.weight"], w["fusion.0.bias"]);
   fused = layerNorm(fused, w["fusion.1.weight"], w["fusion.1.bias"]);
   fused = tanhAct(fused);
@@ -257,40 +282,38 @@ export function inferBattleWarriorDecision(
     w["gru.bias_hh_l0"]
   );
 
-  // 6. Multi-Head Outputs
-  const rawCombatLogits = linear(activeHiddenState, w["combat_head.weight"], w["combat_head.bias"]);
-  const rawMoveLogits = linear(activeHiddenState, w["move_head.weight"], w["move_head.bias"]);
-  const rawCoordMu = tanhAct(linear(activeHiddenState, w["coord_mu_head.weight"], w["coord_mu_head.bias"]));
+  // 5b. Residual Skip Connection: Concat(fused, gru_out) -> 256-dim input
+  const headIn = new Float32Array(256);
+  headIn.set(fused, 0);
+  headIn.set(activeHiddenState, 128);
 
-  // 7. Action Masking - Head 1: Combat
+  // 6. Head 1: Combat (5-action: 0=NONE, 1..4=S1..S4; AA otomatis di background)
+  const rawCombatLogits = linear(headIn, w["combat_head.weight"], w["combat_head.bias"]);
   const combatLogits = new Float32Array(rawCombatLogits);
   const sameRoom = Boolean(opp && self.cell.toLowerCase() === opp.cell.toLowerCase() && opp.alive);
-  const inRange = Boolean(sameRoom && Math.abs(self.x - opp!.x) <= 340.0 && Math.abs(self.y - opp!.y) <= 32.0);
+  const inRange = Boolean(
+    sameRoom && Math.abs(self.x - opp!.x) <= 340.0 && Math.abs(self.y - opp!.y) <= 32.0
+  );
   const selfMp = self.mp_norm * 100.0;
 
   if (!inRange) {
-    combatLogits[1] = -1e9; // AA
-    combatLogits[2] = -1e9; // S1
-    combatLogits[3] = -1e9; // S2
-    combatLogits[5] = -1e9; // S4 (On Guard membutuhkan target hostile dalam jangkauan)
-  }
-  if (!sameRoom) {
-    combatLogits[1] = -1e9;
+    combatLogits[1] = -1e9; // S1
+    combatLogits[2] = -1e9; // S2
+    combatLogits[4] = -1e9; // S4 (On Guard membutuhkan target hostile dalam jangkauan)
   }
 
-  if (!skillsReady[0] || selfMp < 15.0) combatLogits[2] = -1e9;
-  if (!skillsReady[1] || selfMp < 30.0) combatLogits[3] = -1e9;
-  if (!skillsReady[2] || selfMp < 20.0) combatLogits[4] = -1e9;
-  if (!skillsReady[3] || selfMp < 30.0) combatLogits[5] = -1e9;
+  if (!skillsReady[0] || selfMp < 15.0) combatLogits[1] = -1e9;
+  if (!skillsReady[1] || selfMp < 30.0) combatLogits[2] = -1e9;
+  if (!skillsReady[2] || selfMp < 20.0) combatLogits[3] = -1e9;
+  if (!skillsReady[3] || selfMp < 30.0) combatLogits[4] = -1e9;
 
   if (self.isStunned) {
-    for (let i = 1; i < 6; i++) combatLogits[i] = -1e9;
+    for (let i = 1; i < 5; i++) combatLogits[i] = -1e9;
   }
 
   const combatIdx = sampleFromLogits(combatLogits, temperature);
   const combatMap: AtomicCombatAction[] = [
     "NONE",
-    "AUTO_ATTACK",
     "USE_SKILL_1",
     "USE_SKILL_2",
     "USE_SKILL_3",
@@ -298,7 +321,8 @@ export function inferBattleWarriorDecision(
   ];
   const chosenCombat: AtomicCombatAction = combatMap[combatIdx] ?? "NONE";
 
-  // 8. Action Masking - Head 2: Movement Type
+  // 7. Head 2: Movement Type (STAND, WALK, SPRINT)
+  const rawMoveLogits = linear(headIn, w["move_head.weight"], w["move_head.bias"]);
   const moveLogits = new Float32Array(rawMoveLogits);
   if (self.sp_norm < 0.50) {
     moveLogits[2] = -1e9;
@@ -312,31 +336,33 @@ export function inferBattleWarriorDecision(
   const moveMap: AtomicMovementType[] = ["STAND", "WALK", "SPRINT"];
   const chosenMoveType: AtomicMovementType = moveMap[moveIdx] ?? "STAND";
 
-  // 9. Action Head 3: Continuous Point Target Vector
-  let normX = rawCoordMu[0]!;
-  let normY = rawCoordMu[1]!;
+  // 8. Head 3 & 4: Discrete 16-Direction + 4-Distance Movement (hanya aktif saat WALK/SPRINT)
+  let targetX = Math.round(self.x);
+  let targetY = Math.round(self.y);
 
-  if (temperature > 0.05) {
-    const u1 = Math.max(1e-6, Math.random());
-    const u2 = Math.random();
-    const z0 = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
-    const z1 = Math.sqrt(-2.0 * Math.log(u1)) * Math.sin(2.0 * Math.PI * u2);
-
-    normX = Math.min(1.0, Math.max(-1.0, normX + z0 * COORD_STD[0]! * temperature));
-    normY = Math.min(1.0, Math.max(-1.0, normY + z1 * COORD_STD[1]! * temperature));
+  if (chosenMoveType !== "STAND") {
+    const dirLogits = linear(headIn, w["dir_head.weight"], w["dir_head.bias"]);
+    const dirIdx = sampleFromLogits(dirLogits, temperature);
+    const dx = DIR_DX[dirIdx] ?? 0.0;
+    const dy = DIR_DY[dirIdx] ?? 0.0;
+    let dispPx = chosenMoveType === "SPRINT" ? 200.0 : 45.0;
+    if (w["dist_head.weight"] && w["dist_head.bias"]) {
+      const distLogits = linear(headIn, w["dist_head.weight"], w["dist_head.bias"]);
+      const distIdx = sampleFromLogits(distLogits, temperature);
+      dispPx = MOVE_DIST_PX[distIdx] ?? dispPx;
+    }
+    if (chosenMoveType === "SPRINT") {
+      dispPx = Math.max(120.0, dispPx);
+    }
+    targetX = Math.round(
+      Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, self.x + dx * dispPx))
+    );
+    targetY = Math.round(
+      Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, self.y + dy * dispPx))
+    );
   }
 
-  normX = Math.min(1.0, Math.max(-1.0, normX));
-  normY = Math.min(1.0, Math.max(-1.0, normY));
-
-  const targetX = Math.round(
-    Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, self.x + normX * MAX_DISP_PX))
-  );
-  const targetY = Math.round(
-    Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, self.y + normY * MAX_DISP_PX))
-  );
-
-  // 10. Segment Door Detection
+  // 9. Segment Door Detection
   let targetCell: string | undefined = undefined;
   let targetPad: string | undefined = undefined;
 
@@ -362,7 +388,11 @@ export function inferBattleWarriorDecision(
     },
     targetName: opp && sameRoom ? opp.username : undefined,
     reason: `[PureRL] Action: ${chosenCombat} | Move: ${chosenMoveType} -> (${targetX}, ${targetY})${
-      targetCell ? ` [Door: ${targetCell}]` : ""
-    }`,
+      opp && sameRoom
+        ? ` | Opp(${Math.round(opp.x)},${Math.round(opp.y)})`
+        : opp
+        ? ` | OppCell:${opp.cell}`
+        : ""
+    }${targetCell ? ` [Door: ${targetCell}]` : ""}`,
   };
 }

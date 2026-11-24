@@ -108,75 +108,120 @@ export interface DoorTriggerArea {
   spawnY: number;
 }
 
+export interface SolidRect {
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+}
+
+export const AVATAR_SOLID_PAD_X = 18.0;
+export const AVATAR_SOLID_PAD_Y = 4.0;
+
+const STD_TOP_SOLIDS: readonly SolidRect[] = Object.freeze([
+  { xMin: -102.2, xMax: 101.3, yMin: 244.9, yMax: 308.0 },
+  { xMin: 883.1, xMax: 1082.7, yMin: 244.9, yMax: 308.0 },
+]);
+
+// Collider isSolid (asset_23) sudut kiri-atas & kanan-atas presisi 0.1px dari bludrutbrawl_r1.swf
+export const ROOM_SOLIDS: Readonly<Record<string, readonly SolidRect[]>> = Object.freeze({
+  "Enter0": [
+    { xMin: -33.2, xMax: 170.3, yMin: 235.6, yMax: 298.6 },
+    { xMin: 883.1, xMax: 1082.7, yMin: 244.9, yMax: 308.0 },
+  ],
+  "Enter1": [
+    { xMin: -102.2, xMax: 101.3, yMin: 244.9, yMax: 308.0 },
+    { xMin: 809.1, xMax: 1008.7, yMin: 244.9, yMax: 308.0 },
+  ],
+  "Morale1C": [
+    { xMin: -102.2, xMax: 101.3, yMin: 244.9, yMax: 308.0 },
+    { xMin: 859.1, xMax: 1058.7, yMin: 244.9, yMax: 308.0 },
+  ],
+  "Morale0C": STD_TOP_SOLIDS,
+  "Morale0B": STD_TOP_SOLIDS,
+  "Morale0A": STD_TOP_SOLIDS,
+  "Captain0": STD_TOP_SOLIDS,
+  "Resource0B": STD_TOP_SOLIDS,
+  "Resource0A": STD_TOP_SOLIDS,
+  "Crosslower": STD_TOP_SOLIDS,
+  "Crossupper": STD_TOP_SOLIDS,
+  "Resource1A": STD_TOP_SOLIDS,
+  "Resource1B": STD_TOP_SOLIDS,
+  "Morale1A": STD_TOP_SOLIDS,
+  "Morale1B": STD_TOP_SOLIDS,
+  "Captain1": STD_TOP_SOLIDS,
+});
+
+// Koordinat pintu Plate_28 presisi 0.1px dari bludrutbrawl_r1.swf (sinkron 1:1 dgn sim/world/bludrut_map.py)
 export const ROOM_DOORS: Readonly<Record<string, readonly DoorTriggerArea[]>> = Object.freeze({
   // --- BLUE SIDE ---
   "Enter0": [
-    { targetCell: "Morale0C", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Morale0C", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Morale0C": [
-    { targetCell: "Enter0", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 322.5, spawnY: 353.0 },
-    { targetCell: "Morale0B", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 },
-    { targetCell: "Captain0", targetPad: "Top", xMin: 401.0, xMax: 573.0, yMin: 275.0, yMax: 300.0, spawnX: 488.0, spawnY: 430.0 }
+    { targetCell: "Enter0", targetPad: "Right", xMin: 101.3, xMax: 218.9, yMin: 249.1, yMax: 296.8, spawnX: 322.5, spawnY: 353.0 },
+    { targetCell: "Morale0B", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 },
+    { targetCell: "Captain0", targetPad: "Top", xMin: 400.3, xMax: 573.2, yMin: 237.8, yMax: 276.7, spawnX: 488.0, spawnY: 430.0 }
   ],
   "Morale0B": [
-    { targetCell: "Morale0C", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Morale0A", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Morale0C", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Morale0A", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Morale0A": [
-    { targetCell: "Morale0B", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Crosslower", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Morale0B", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Crosslower", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Captain0": [
-    { targetCell: "Morale0C", targetPad: "Bottom", xMin: 35.0, xMax: 930.0, yMin: 455.0, yMax: 500.0, spawnX: 488.0, spawnY: 308.0 }
+    { targetCell: "Morale0C", targetPad: "Bottom", xMin: 0.0, xMax: 960.8, yMin: 457.0, yMax: 504.7, spawnX: 488.0, spawnY: 308.0 }
   ],
 
   // --- TOP ROW (RESOURCES) ---
   "Resource0B": [
-    { targetCell: "Resource0A", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Resource0A", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Resource0A": [
-    { targetCell: "Resource0B", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Crossupper", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Resource0B", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Crossupper", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
 
   // --- CENTER CROSS ---
   "Crosslower": [
-    { targetCell: "Morale0A", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Morale1A", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 },
-    { targetCell: "Crossupper", targetPad: "Top", xMin: 430.0, xMax: 545.0, yMin: 255.0, yMax: 300.0, spawnX: 488.0, spawnY: 430.0 }
+    { targetCell: "Morale0A", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Morale1A", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 },
+    { targetCell: "Crossupper", targetPad: "Top", xMin: 428.6, xMax: 546.2, yMin: 250.9, yMax: 298.7, spawnX: 488.0, spawnY: 430.0 }
   ],
   "Crossupper": [
-    { targetCell: "Resource0A", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Resource1A", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 },
-    { targetCell: "Crosslower", targetPad: "Bottom", xMin: 35.0, xMax: 930.0, yMin: 465.0, yMax: 500.0, spawnX: 488.0, spawnY: 308.0 }
+    { targetCell: "Resource0A", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Resource1A", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 },
+    { targetCell: "Crosslower", targetPad: "Bottom", xMin: -0.5, xMax: 960.3, yMin: 462.9, yMax: 510.7, spawnX: 488.0, spawnY: 308.0 }
   ],
 
   // --- RED SIDE ---
   "Resource1A": [
-    { targetCell: "Crossupper", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Resource1B", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Crossupper", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Resource1B", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Resource1B": [
-    { targetCell: "Resource1A", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 }
+    { targetCell: "Resource1A", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 }
   ],
   "Morale1A": [
-    { targetCell: "Crosslower", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Morale1B", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Crosslower", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Morale1B", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Morale1B": [
-    { targetCell: "Morale1A", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Morale1C", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 191.0, spawnY: 351.0 }
+    { targetCell: "Morale1A", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Morale1C", targetPad: "Left", xMin: 763.6, xMax: 881.2, yMin: 250.9, yMax: 298.7, spawnX: 191.0, spawnY: 351.0 }
   ],
   "Morale1C": [
-    { targetCell: "Morale1B", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 },
-    { targetCell: "Captain1", targetPad: "Top", xMin: 401.0, xMax: 573.0, yMin: 275.0, yMax: 300.0, spawnX: 488.0, spawnY: 430.0 },
-    { targetCell: "Enter1", targetPad: "Left", xMin: 765.0, xMax: 865.0, yMin: 255.0, yMax: 300.0, spawnX: 595.0, spawnY: 353.0 }
+    { targetCell: "Morale1B", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 },
+    { targetCell: "Captain1", targetPad: "Top", xMin: 400.3, xMax: 573.2, yMin: 237.8, yMax: 276.7, spawnX: 488.0, spawnY: 430.0 },
+    { targetCell: "Enter1", targetPad: "Left", xMin: 744.6, xMax: 862.1, yMin: 249.1, yMax: 296.8, spawnX: 595.0, spawnY: 353.0 }
   ],
   "Captain1": [
-    { targetCell: "Morale1C", targetPad: "Bottom", xMin: 35.0, xMax: 930.0, yMin: 455.0, yMax: 500.0, spawnX: 488.0, spawnY: 308.0 }
+    { targetCell: "Morale1C", targetPad: "Bottom", xMin: 0.0, xMax: 960.8, yMin: 457.0, yMax: 504.7, spawnX: 488.0, spawnY: 308.0 }
   ],
   "Enter1": [
-    { targetCell: "Morale1C", targetPad: "Right", xMin: 120.0, xMax: 220.0, yMin: 255.0, yMax: 300.0, spawnX: 787.5, spawnY: 351.0 }
+    { targetCell: "Morale1C", targetPad: "Right", xMin: 103.6, xMax: 221.2, yMin: 250.9, yMax: 298.7, spawnX: 787.5, spawnY: 351.0 }
   ]
 });
 

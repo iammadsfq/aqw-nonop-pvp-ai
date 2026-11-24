@@ -1,266 +1,5 @@
 {
   "classes": {
-    "Warrior": {
-      "className": "Warrior",
-      "level": 100,
-      "maxHealth": 8455,
-      "maxMana": 100,
-      "walkSpeed": 8,
-      "wDPS": 163,
-      "computedStats": {
-        "haste": 0.1327,
-        "strength": 268,
-        "wisdom": 138,
-        "dexterity": 230,
-        "endurance": 1291,
-        "intellect": 100,
-        "luck": 355,
-        "attackPower": 784,
-        "spellPower": 200,
-        "criticalChance": 0.2763,
-        "criticalMultiplier": 3.754,
-        "evasionChance": 0.2253
-      },
-      "rawSta": {
-        "$END": 1291,
-        "$cai": 0.9,
-        "$shb": 0,
-        "$cdi": 1,
-        "$DEX": 230,
-        "$cmo": 1,
-        "$cpi": 1,
-        "$tdo": 0.2253,
-        "$cao": 1,
-        "$cho": 1,
-        "$STR": 268,
-        "_LCK": 46,
-        "$cmc": 1,
-        "$tcr": 0.2763,
-        "_DEX": 168,
-        "$INT": 100,
-        "$WIS": 138,
-        "$LCK": 355,
-        "$thi": 0.2035,
-        "$cmi": 0.873,
-        "$scm": 3.754,
-        "$cpo": 1.1,
-        "$dsh": 50,
-        "$sp": 200,
-        "$ap": 784,
-        "_INT": 38,
-        "_END": 229,
-        "$chi": 1,
-        "$smb": 0,
-        "_WIS": 76,
-        "$cdo": 1,
-        "_STR": 206,
-        "$tha": 0.1327
-      },
-      "equippedItems": [
-        {
-          "id": 53306,
-          "name": "Crystallis Overdrive",
-          "category": "Cape",
-          "equipSlot": "ba",
-          "enhancementLevel": 100,
-          "enhancementPatternId": 9
-        },
-        {
-          "id": 15654,
-          "name": "Warrior",
-          "category": "Class",
-          "equipSlot": "ar",
-          "enhancementLevel": 100,
-          "enhancementPatternId": 9
-        },
-        {
-          "id": 25150,
-          "name": "1st Betrayal Blade of Nulgath",
-          "category": "Sword",
-          "equipSlot": "Weapon",
-          "enhancementLevel": 100,
-          "enhancementPatternId": 9
-        },
-        {
-          "id": 40086,
-          "name": "Platinum PvP Amulet +5000",
-          "category": "Necklace",
-          "equipSlot": "am",
-          "enhancementLevel": 0,
-          "enhancementPatternId": 0
-        },
-        {
-          "id": 53778,
-          "name": "Harlequin Warrior",
-          "category": "Armor",
-          "equipSlot": "co",
-          "enhancementLevel": 0,
-          "enhancementPatternId": 0
-        },
-        {
-          "id": 63820,
-          "name": "Alchemical Commander's Veil + Locks",
-          "category": "Helm",
-          "equipSlot": "he",
-          "enhancementLevel": 100,
-          "enhancementPatternId": 9
-        }
-      ],
-      "skills": [
-        {
-          "ts": 1793730950436,
-          "fx": "m",
-          "nam": "Auto Attack",
-          "damage": 1,
-          "dsrc": "AP2",
-          "actID": -1,
-          "lock": false,
-          "ref": "aa",
-          "cd": 2000,
-          "lastTS": 1793730947152,
-          "sArg2": "",
-          "anim": "Attack1,Attack2",
-          "isOK": true,
-          "tgt": "h",
-          "range": 301,
-          "typ": "aa",
-          "id": 16,
-          "mp": 0,
-          "desc": "A basic attack, taught to all adventurers. Damage dealt is based on your weapon damage.",
-          "icon": "iwd1",
-          "auto": true,
-          "sArg1": ""
-        },
-        {
-          "auras": [
-            {}
-          ],
-          "fx": "m",
-          "nam": "Decisive Strike",
-          "damage": 1.3,
-          "dsrc": "AP2",
-          "actID": -1,
-          "lock": false,
-          "ref": "a1",
-          "cd": 2000,
-          "auto": false,
-          "lastTS": 1793730939635,
-          "sArg2": "",
-          "anim": "Attack3",
-          "isOK": true,
-          "tgt": "h",
-          "range": 301,
-          "typ": "p",
-          "id": 2191,
-          "mp": 5,
-          "desc": "A powerful strike. Applies Armor Shred to your target, reducing their Damage Resistance by 10% for 5 seconds.",
-          "icon": "ims2,iwaxe",
-          "sArg1": "",
-          "ts": 1793730947151
-        },
-        {
-          "auras": [
-            {}
-          ],
-          "fx": "m",
-          "nam": "Imbalancing Strike",
-          "damage": 2.4,
-          "dsrc": "AP2",
-          "actID": -1,
-          "lock": false,
-          "ref": "a2",
-          "cd": 10000,
-          "auto": false,
-          "lastTS": 0,
-          "sArg2": "",
-          "anim": "Stab",
-          "isOK": true,
-          "tgt": "h",
-          "range": 301,
-          "typ": "p",
-          "id": 2192,
-          "mp": 20,
-          "desc": "A powerful and precise blow which stuns your target for 3 seconds.",
-          "icon": "iss1",
-          "sArg1": "",
-          "ts": 1793730937860
-        },
-        {
-          "auras": [
-            {},
-            {}
-          ],
-          "fx": "m",
-          "nam": "Prepared Strike",
-          "actID": -1,
-          "lock": false,
-          "auto": false,
-          "lastTS": 0,
-          "ref": "a3",
-          "cd": 12000,
-          "sArg2": "",
-          "anim": "Point",
-          "isOK": true,
-          "tgt": "s",
-          "range": 301,
-          "typ": "p",
-          "id": 2193,
-          "mp": 10,
-          "desc": "Empower your weapon, causing your next two Auto Attacks to be unavoidable critical hits. If On Guard was active at the time of application, the Auto Attacks will deal double damage. ",
-          "icon": "imd1,iwsword",
-          "sArg1": "",
-          "ts": 1793730941073
-        },
-        {
-          "auras": [
-            {}
-          ],
-          "fx": "m",
-          "nam": "On Guard",
-          "tgtMin": 1,
-          "actID": -1,
-          "lock": false,
-          "auto": false,
-          "ref": "a4",
-          "tgtMax": 1,
-          "cd": 10000,
-          "lastTS": 0,
-          "sArg2": "",
-          "anim": "ShieldBlock",
-          "isOK": true,
-          "tgt": "s",
-          "range": 301,
-          "typ": "p",
-          "id": 2194,
-          "mp": 15,
-          "desc": "Take a defensive stance. Applies On Guard, increasing your Damage Resistance by 50% for 5 seconds.",
-          "icon": "iwshield",
-          "sArg1": "",
-          "ts": 1793730945665
-        },
-        {
-          "strl": "",
-          "fx": "",
-          "nam": "Potions",
-          "actID": -1,
-          "lock": false,
-          "ref": "i1",
-          "cd": 60000,
-          "sArg2": "",
-          "anim": "Cheer",
-          "isOK": true,
-          "tgt": "f",
-          "range": 808,
-          "typ": "i",
-          "mp": 0,
-          "auto": false,
-          "desc": "Equip a potion or scroll from your inventory to use it here.",
-          "icon": "icu1",
-          "sArg1": "",
-          "ts": 0
-        }
-      ]
-    },
     "Battle Warrior": {
       "className": "Battle Warrior",
       "level": 100,
@@ -512,6 +251,289 @@
           "ts": 0
         }
       ]
+    },
+    "Battle Bard": {
+      "className": "Battle Bard",
+      "level": 100,
+      "enhancementNote": "Full Wizard + PvP Amulet +5000 (verified sAct + stu + PvP ct 2026-11-23)",
+      "maxHealth": 8840,
+      "maxMana": 100,
+      "walkSpeed": 8,
+      "wDPS": 97,
+      "computedStats": {
+        "haste": 0.4718,
+        "strength": 61,
+        "wisdom": 240,
+        "dexterity": 76,
+        "endurance": 1368,
+        "intellect": 538,
+        "luck": 238,
+        "attackPower": 122,
+        "spellPower": 1243,
+        "criticalChance": 0.3123,
+        "criticalMultiplier": 3.0111,
+        "evasionChance": 0.1906,
+        "magicalOut": 1.6832,
+        "magicalIn": 0.3168
+      },
+      "passives": [
+        {
+          "ref": "p1",
+          "nam": "Toured The World",
+          "effects": [
+            {
+              "sta": "WIS",
+              "typ": "*",
+              "val": 1.2
+            }
+          ]
+        },
+        {
+          "ref": "p2",
+          "nam": "Agitato Allegro",
+          "effects": [
+            {
+              "sta": "tha",
+              "typ": "+",
+              "val": 0.1
+            },
+            {
+              "sta": "tcr",
+              "typ": "+",
+              "val": 0.08
+            }
+          ]
+        }
+      ],
+      "skills": [
+        {
+          "id": 1834,
+          "ref": "aa",
+          "nam": "Autoplay",
+          "typ": "aa",
+          "tgt": "h",
+          "fx": "m",
+          "damage": 0.9,
+          "dsrc": "SP2",
+          "range": 301,
+          "mp": 0,
+          "cd": 1500,
+          "auto": true
+        },
+        {
+          "id": 1833,
+          "ref": "a1",
+          "nam": "Bodhran",
+          "typ": "m",
+          "tgt": "f",
+          "tgtMin": 1,
+          "tgtMax": 20,
+          "fx": "w",
+          "range": 3000,
+          "mp": 20,
+          "cd": 15000,
+          "aura": "Drums of War",
+          "dur": 10,
+          "effects": {
+            "cao": 0.2,
+            "tha": 0.1,
+            "tcr": 0.05
+          }
+        },
+        {
+          "id": 1835,
+          "ref": "a2",
+          "nam": "Cantor's Lament",
+          "typ": "m",
+          "tgt": "h",
+          "fx": "m",
+          "damage": 0.6,
+          "dsrc": "SP1",
+          "range": 808,
+          "mp": 10,
+          "cd": 2000,
+          "aura": "Crescendo",
+          "dur": 10,
+          "dotNote": "Scales each time target is attacked (observed 116->251 in PvP, 129->279 vs NPC)"
+        },
+        {
+          "id": 1836,
+          "ref": "a3",
+          "nam": "O'Carolan's Reel",
+          "typ": "m",
+          "tgt": "f",
+          "tgtMin": 1,
+          "tgtMax": 20,
+          "fx": "w",
+          "range": 3000,
+          "mp": 30,
+          "cd": 12000,
+          "aura": "Healing Reel",
+          "dur": 10,
+          "hotPer2sBase": 675,
+          "effects": {
+            "cmc": -0.3
+          }
+        },
+        {
+          "id": 1837,
+          "ref": "a4",
+          "nam": "Dissonance",
+          "typ": "m",
+          "tgt": "h",
+          "fx": "w",
+          "range": 808,
+          "mp": 10,
+          "cd": 15000,
+          "aura": "Dissonance",
+          "dur": 15,
+          "effects": {
+            "cao": -0.15,
+            "tha": -0.15,
+            "tcr": -0.05,
+            "attackerBonusMp": true
+          }
+        }
+      ]
+    },
+    "Battle Healer": {
+      "className": "Battle Healer",
+      "level": 100,
+      "enhancementNote": "Full Wizard (base HP 3340; +5500 with PvP Amulet +5000 = 8840 in Bludrut Brawl) \u2014 verified sAct + stu 2026-11-23",
+      "maxHealth": 8840,
+      "maxMana": 100,
+      "walkSpeed": 8,
+      "wDPS": 97,
+      "computedStats": {
+        "haste": 0.3718,
+        "strength": 61,
+        "wisdom": 200,
+        "dexterity": 76,
+        "endurance": 1368,
+        "intellect": 538,
+        "luck": 238,
+        "attackPower": 122,
+        "spellPower": 1243,
+        "criticalChance": 0.212,
+        "criticalMultiplier": 3.0111,
+        "evasionChance": 0.1754,
+        "incomingDmgMult": 0.9,
+        "healingOutMult": 1.1,
+        "magicalOut": 1.6832,
+        "magicalIn": 0.3168
+      },
+      "passives": [
+        {
+          "ref": "p1",
+          "nam": "Pure Hearted",
+          "effects": [
+            {
+              "sta": "cho",
+              "typ": "+",
+              "val": 0.1
+            }
+          ]
+        },
+        {
+          "ref": "p2",
+          "nam": "Resolute",
+          "effects": [
+            {
+              "sta": "cai",
+              "typ": "+",
+              "val": -0.1
+            }
+          ]
+        }
+      ],
+      "skills": [
+        {
+          "id": 1848,
+          "ref": "aa",
+          "nam": "Auto attack",
+          "typ": "aa",
+          "tgt": "h",
+          "fx": "m",
+          "damage": 1.0,
+          "dsrc": "AP2",
+          "range": 301,
+          "mp": 0,
+          "cd": 2000,
+          "auto": true
+        },
+        {
+          "id": 1851,
+          "ref": "a1",
+          "nam": "Heartbeat",
+          "typ": "m",
+          "tgt": "h",
+          "fx": "w",
+          "damage": 10,
+          "dsrc": "cMPm",
+          "range": 808,
+          "mp": 20,
+          "cd": 2000,
+          "forceResult": "hit"
+        },
+        {
+          "id": 1850,
+          "ref": "a2",
+          "nam": "Healing Word",
+          "typ": "m",
+          "tgt": "f",
+          "tgtMin": 1,
+          "tgtMax": 4,
+          "fx": "w",
+          "damage": -6,
+          "dsrc": "AoE1",
+          "range": 3000,
+          "mp": 20,
+          "cd": 8000,
+          "ct": 2000,
+          "aura": "Radiance",
+          "dur": 16
+        },
+        {
+          "id": 1852,
+          "ref": "a3",
+          "nam": "Energy Flow",
+          "typ": "m",
+          "tgt": "h",
+          "fx": "w",
+          "range": 808,
+          "mp": 5,
+          "cd": 12000,
+          "auras": [
+            {
+              "nam": "Energy Flow",
+              "dur": 12
+            },
+            {
+              "nam": "Inhibition",
+              "dur": 8,
+              "effects": {
+                "cao": -0.3
+              }
+            }
+          ]
+        },
+        {
+          "id": 1853,
+          "ref": "a4",
+          "nam": "Clear Mind",
+          "typ": "m",
+          "tgt": "f",
+          "fx": "w",
+          "range": 808,
+          "mp": 20,
+          "cd": 20000,
+          "aura": "Clear Mind",
+          "dur": 10,
+          "effects": {
+            "cmc": -0.5
+          }
+        }
+      ]
     }
   },
   "aurasCatalog": {
@@ -542,6 +564,63 @@
       "category": null,
       "type": "s",
       "value": null
+    },
+    "Drums of War": {
+      "name": "Drums of War",
+      "duration": 10,
+      "type": "s",
+      "effects": {
+        "cao": 0.2,
+        "tha": 0.1,
+        "tcr": 0.05
+      }
+    },
+    "Crescendo": {
+      "name": "Crescendo",
+      "duration": 10,
+      "type": "s",
+      "dotScaling": true
+    },
+    "Healing Reel": {
+      "name": "Healing Reel",
+      "duration": 10,
+      "type": "s",
+      "hotPer2sBase": 675,
+      "effects": {
+        "cmc": -0.3
+      }
+    },
+    "Dissonance": {
+      "name": "Dissonance",
+      "duration": 15,
+      "type": "s",
+      "effects": {
+        "cao": -0.15,
+        "tha": -0.15,
+        "tcr": -0.05
+      }
+    },
+    "Radiance": {
+      "name": "Radiance",
+      "duration": 16,
+      "type": "s",
+      "hot": true
+    },
+    "Inhibition": {
+      "name": "Inhibition",
+      "duration": 8,
+      "type": "s",
+      "effects": {
+        "cao": -0.3
+      }
+    },
+    "Clear Mind": {
+      "name": "Clear Mind",
+      "duration": 10,
+      "type": "s",
+      "effects": {
+        "cmc": -0.5
+      }
     }
   },
   "mapSnapshots": {

@@ -61,6 +61,10 @@ export class EntityTracker {
   private entIdToName = new Map<number, string>();
   private myUsername: string = "";
   private myPvpTeam: number = -1; // -1: Unknown, 0: Blue, 1: Red
+  // Server-authoritative conservative SP tracking (anti sprint-desync)
+  private serverSp: number = 100;
+  private lastServerSpTs: number = Date.now();
+  private lastLocalSprintTs: number = 0;
   private selfLocalStats: CanonicalStats = {
     inDmgMult: 1.0,
     outDmgMult: 1.0,
@@ -163,6 +167,9 @@ export class EntityTracker {
   private handleMoveToArea(dataObj: any): void {
     this.entities.clear();
     this.entIdToName.clear();
+    this.serverSp = 100;
+    this.lastServerSpTs = Date.now();
+    this.lastLocalSprintTs = 0;
 
     if (typeof dataObj.pvpTeam === "number") {
       this.myPvpTeam = dataObj.pvpTeam;
@@ -297,7 +304,12 @@ export class EntityTracker {
           ent.mp_norm = Math.min(1.0, Math.max(0.0, vObj.intMP / 100.0));
         }
         if (typeof vObj.intSP === "number") {
-          ent.sp_norm = Math.min(1.0, Math.max(0.0, vObj.intSP / 100.0));
+          const spVal = Math.min(100, Math.max(0, vObj.intSP));
+          ent.sp_norm = spVal / 100.0;
+          if (uName.toLowerCase() === this.myUsername) {
+            this.serverSp = spVal;
+            this.lastServerSpTs = Date.now();
+          }
         }
       }
     }
@@ -399,7 +411,12 @@ export class EntityTracker {
       ent.mp_norm = Math.min(1.0, Math.max(0.0, o.intMP / 100.0));
     }
     if (typeof o.intSP === "number") {
-      ent.sp_norm = Math.min(1.0, Math.max(0.0, o.intSP / 100.0));
+      const spVal = Math.min(100, Math.max(0, o.intSP));
+      ent.sp_norm = spVal / 100.0;
+      if (uName === this.myUsername) {
+        this.serverSp = spVal;
+        this.lastServerSpTs = Date.now();
+      }
     }
     if (typeof o.intState === "number") ent.alive = o.intState !== 0;
   }
@@ -434,7 +451,12 @@ export class EntityTracker {
         ent.alive = ent.currentHp > 0;
       }
       if (k === "intSP") {
-        ent.sp_norm = Math.min(1.0, Math.max(0.0, Number(v) / 100.0));
+        const spVal = Math.min(100, Math.max(0, Number(v)));
+        ent.sp_norm = spVal / 100.0;
+        if (uName === this.myUsername) {
+          this.serverSp = spVal;
+          this.lastServerSpTs = Date.now();
+        }
       }
     }
   }
@@ -584,8 +606,24 @@ export class EntityTracker {
           this.entIdToName.set(p.entId, uName);
         }
         if (p.cell) ent.cell = p.cell;
-        if (typeof p.x === "number" && (p.x !== 0 || ent.x === 0)) ent.x = p.x;
-        if (typeof p.y === "number" && (p.y !== 0 || ent.y === 0)) ent.y = p.y;
+        // Prioritaskan posisi live terinterpolasi dari Flash MovieClip (world.avatars[entId].pMC.x/y)
+        // agar tidak mengejar titik klik (tx/ty) yang langsung teleport 800px saat lawan klik jauh!
+        let gotLivePos = false;
+        if (ent.entId > 0 && ent.cell.toLowerCase() === (bot.player.cell || "").toLowerCase()) {
+          try {
+            const fx = bot.flash?.get<number>(`world.avatars.${ent.entId}.pMC.x`);
+            const fy = bot.flash?.get<number>(`world.avatars.${ent.entId}.pMC.y`);
+            if (typeof fx === "number" && typeof fy === "number" && !Number.isNaN(fx) && !Number.isNaN(fy) && (fx !== 0 || fy !== 0)) {
+              ent.x = fx;
+              ent.y = fy;
+              gotLivePos = true;
+            }
+          } catch (_) {}
+        }
+        if (!gotLivePos) {
+          if (typeof p.x === "number" && (p.x !== 0 || ent.x === 0)) ent.x = p.x;
+          if (typeof p.y === "number" && (p.y !== 0 || ent.y === 0)) ent.y = p.y;
+        }
         if (typeof p.maxHp === "number" && p.maxHp > 0) ent.maxHp = p.maxHp;
         if (typeof p.hp === "number") {
           ent.currentHp = Math.max(0, p.hp);
@@ -623,9 +661,14 @@ export class EntityTracker {
         ent.hp_norm = Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp));
         ent.mp_norm = Math.min(1.0, Math.max(0.0, bot.player.mana / 100.0));
 
-        const rawSp = bot.flash?.get<number>("world.myAvatar.dataLeaf.intSP") ?? 100;
-        ent.sp_norm = Math.min(1.0, Math.max(0.0, rawSp / 100.0));
+        const safeSp = this.getSafeSelfSp(Boolean(bot.player.inCombat));
+        ent.sp_norm = Math.min(1.0, Math.max(0.0, safeSp / 100.0));
         ent.alive = bot.player.alive;
+        if (!ent.alive) {
+          this.serverSp = 100;
+          this.lastServerSpTs = Date.now();
+          this.lastLocalSprintTs = 0;
+        }
         ent.isAlly = true;
         ent.lastSeenTs = Date.now();
       }
@@ -651,6 +694,27 @@ export class EntityTracker {
         ent.timeSinceLastAction += dtSec;
       }
     }
+  }
+
+  public recordLocalSprintSpend(): void {
+    this.serverSp = Math.max(0, this.serverSp - 50);
+    this.lastLocalSprintTs = Date.now();
+    this.lastServerSpTs = Date.now();
+  }
+
+  /**
+   * Mengembalikan estimasi SP konservatif berbasis paket server (`ct`/`uotls`)
+   * agar client tidak pernah sprint (speed=24) saat SP di server masih < 50.
+   */
+  public getSafeSelfSp(inCombat: boolean): number {
+    const flashSp = bot.flash?.get<number>("world.myAvatar.dataLeaf.intSP") ?? 100;
+    const now = Date.now();
+    const refTs = Math.max(this.lastServerSpTs, this.lastLocalSprintTs);
+    // Hanya hitung tick regen 2 detik penuh secara konservatif (+4 in-combat, +20 OOC)
+    const fullTicks = Math.floor(Math.max(0, now - refTs) / 2000);
+    const regenPerTick = inCombat ? 4 : 20;
+    const estServerSp = Math.min(100, this.serverSp + fullTicks * regenPerTick);
+    return Math.min(flashSp, estServerSp);
   }
 
   public getSelf(): TrackedEntity {
