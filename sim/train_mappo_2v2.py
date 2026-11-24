@@ -596,9 +596,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         policy.load_state_dict(sd, strict=True)
         print(f"[✓] Loaded warmstart checkpoint: {args.warmstart}")
     elif globals().get("BASE_WEIGHTS_B64"):
+        import zlib
         raw_bytes = base64.b64decode(globals()["BASE_WEIGHTS_B64"])
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except zlib.error:
+            pass
         ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device)
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        sd = {k: v.float() if torch.is_floating_point(v) else v for k, v in sd.items()}
         policy.load_state_dict(sd, strict=True)
         print(f"[✓] Loaded embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
 

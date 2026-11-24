@@ -142,8 +142,11 @@ EOF
   "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" << 'PYEOF'
 import base64
+import io
 import pathlib
 import sys
+import zlib
+import torch
 
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
@@ -161,7 +164,7 @@ def slice_from_marker(path_str: str, marker: str) -> str:
     idx = next(i for i, l in enumerate(lines) if marker in l) - 1
     return "\n".join(lines[idx:])
 
-spec_json_b64 = base64.b64encode(pathlib.Path("sim/data/aqw_classes_spec.json").read_bytes()).decode("ascii")
+spec_json_b64 = base64.b64encode(zlib.compress(pathlib.Path("sim/data/aqw_classes_spec.json").read_bytes(), 9)).decode("ascii")
 map_src = strip_future(pathlib.Path("sim/world/bludrut_map.py").read_text(encoding="utf-8"))
 mrm_src = strip_future(pathlib.Path("sim/combat/mrm.py").read_text(encoding="utf-8"))
 cls_src = slice_from_marker("sim/combat/classes.py", "CLASS_ORDER:")
@@ -172,8 +175,14 @@ trn_src = trn_src.split('if __name__ == "__main__":')[0]
 
 ws_b64 = ""
 if ws_path and pathlib.Path(ws_path).is_file():
-    ws_b64 = base64.b64encode(pathlib.Path(ws_path).read_bytes()).decode("ascii")
-    print(f"[✓] Embedded warmstart ({len(ws_b64):,} chars base64)")
+    ckpt = torch.load(ws_path, map_location="cpu")
+    sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    sd_fp16 = {k: (v.half() if torch.is_floating_point(v) else v) for k, v in sd.items()}
+    buf = io.BytesIO()
+    torch.save({"model": sd_fp16}, buf)
+    comp = zlib.compress(buf.getvalue(), 9)
+    ws_b64 = base64.b64encode(comp).decode("ascii")
+    print(f"[✓] Embedded fp16+zlib warmstart ({len(ws_b64):,} chars base64)")
 
 stage_int = int(stage)
 arena_col = "True" if stage_int in (1, 2) else "False"
@@ -192,6 +201,7 @@ import os
 import random
 import sys
 import time
+import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -220,7 +230,7 @@ _SPEC_JSON_B64 = """{spec_json_b64}"""
 # ==============================================================================
 {cls_src}
 
-EMBEDDED_CLASSES_SPEC_JSON = base64.b64decode(_SPEC_JSON_B64).decode("utf-8")
+EMBEDDED_CLASSES_SPEC_JSON = zlib.decompress(base64.b64decode(_SPEC_JSON_B64)).decode("utf-8")
 
 # ==============================================================================
 # MODULE 4: sim/bludrut_team_env.py
