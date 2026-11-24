@@ -144,19 +144,26 @@ class ClassProfile:
 
 
 _CACHE: Optional[Dict[str, ClassProfile]] = None
+EMBEDDED_CLASSES_SPEC_JSON: str = ""
 
 
-def _spec_path() -> Path:
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parent.parent / "data" / "aqw_classes_spec.json",
-        Path("sim/data/aqw_classes_spec.json"),
-        Path("data/aqw_classes_spec.json"),
-    ]
+def _spec_path() -> Optional[Path]:
+    try:
+        here = Path(__file__).resolve()
+        candidates = [
+            here.parent.parent / "data" / "aqw_classes_spec.json",
+            Path("sim/data/aqw_classes_spec.json"),
+            Path("data/aqw_classes_spec.json"),
+        ]
+    except NameError:
+        candidates = [
+            Path("sim/data/aqw_classes_spec.json"),
+            Path("data/aqw_classes_spec.json"),
+        ]
     for p in candidates:
         if p.exists():
             return p
-    raise FileNotFoundError(f"Could not find aqw_classes_spec.json in {candidates}")
+    return None
 
 
 def load_class_profiles() -> Dict[str, ClassProfile]:
@@ -164,7 +171,13 @@ def load_class_profiles() -> Dict[str, ClassProfile]:
     if _CACHE is not None:
         return _CACHE
 
-    raw = json.loads(_spec_path().read_text(encoding="utf-8"))
+    if EMBEDDED_CLASSES_SPEC_JSON:
+        raw = json.loads(EMBEDDED_CLASSES_SPEC_JSON)
+    else:
+        sp = _spec_path()
+        if sp is None:
+            raise FileNotFoundError("Could not find aqw_classes_spec.json and EMBEDDED_CLASSES_SPEC_JSON is empty")
+        raw = json.loads(sp.read_text(encoding="utf-8"))
     classes_raw = raw["classes"]
     auras_raw = raw.get("aurasCatalog", {})
 

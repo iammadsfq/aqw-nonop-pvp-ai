@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# scripts/train-2v2.sh
+# Pipeline otomatis merakit single-file bundle 2v2 CTDE MAPPO (termasuk JSON spec
+# 6 class Non-OP + SWF map + MRM + BludrutTeamEnv + MAPPO trainer), menjalankan
+# training di Kaggle atau lokal, dan mengunduh bobot ke src/ai/weights_2v2.ts.
+#
+# Contoh:
+#   ./scripts/train-2v2.sh --stage 1 --updates 600 --envs 16 --out-name mappo_2v2_stage1_v1
+#   ./scripts/train-2v2.sh --stage 2 --updates 600 --warmstart sim/weights/mappo_2v2_stage1_v1/bludrut_mappo_2v2_best.pt --out-name mappo_2v2_stage2_v1
+#   ./scripts/train-2v2.sh --stage 1 --updates 10 --envs 4 --local --out-name mappo_2v2_local_test
+# ==============================================================================
+set -euo pipefail
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_ROOT"
+
+KERNEL_SLUG="iammadsfq/aqw-pvp-training"
+STAGE_DIR="sim/.kaggle_stage_2v2"
+
+STAGE=1
+UPDATES=600
+ENVS=16
+ROLLOUT_STEPS=128
+CHUNK_LEN=16
+KILLS=3
+LR="3e-4"
+GAMMA="0.995"
+ENT_COEF="0.020"
+SELFPLAY_PROB="0.35"
+SELFPLAY_WARMUP=100
+EVAL_INTERVAL=30
+EVAL_EPS=6
+SEED=42
+OUTPUT_NAME="mappo_2v2_stage1_v1"
+WARMSTART_FILE=""
+RUN_LOCAL=0
+PUSH_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage) STAGE="$2"; shift 2 ;;
+    --updates) UPDATES="$2"; shift 2 ;;
+    --envs) ENVS="$2"; shift 2 ;;
+    --rollout-steps) ROLLOUT_STEPS="$2"; shift 2 ;;
+    --chunk-len) CHUNK_LEN="$2"; shift 2 ;;
+    --kills) KILLS="$2"; shift 2 ;;
+    --lr) LR="$2"; shift 2 ;;
+    --gamma) GAMMA="$2"; shift 2 ;;
+    --ent-coef) ENT_COEF="$2"; shift 2 ;;
+    --selfplay-prob) SELFPLAY_PROB="$2"; shift 2 ;;
+    --selfplay-warmup) SELFPLAY_WARMUP="$2"; shift 2 ;;
+    --eval-interval) EVAL_INTERVAL="$2"; shift 2 ;;
+    --eval-eps) EVAL_EPS="$2"; shift 2 ;;
+    --seed) SEED="$2"; shift 2 ;;
+    --out-name) OUTPUT_NAME="$2"; shift 2 ;;
+    --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
+    --local) RUN_LOCAL=1; shift 1 ;;
+    --push-only) PUSH_ONLY=1; shift 1 ;;
+    *) echo "Unknown arg: $1"; exit 1 ;;
+  esac
+done
+
+PYTHON_BIN=".venv/bin/python3"
+[ -x "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3)"
+OUTPUT_DIR="sim/weights/$OUTPUT_NAME"
+mkdir -p "$OUTPUT_DIR"
+
+COLOSSEUM_FLAG=""
+DOORS_FLAG=""
+if [ "$STAGE" -eq 1 ]; then
+  COLOSSEUM_FLAG="--arena-colosseum"
+  MODE_DESC="STAGE 1: 2v2 COLOSSEUM (NO DOORS, 10 LEGAL NON-OP COMPS)"
+elif [ "$STAGE" -eq 2 ]; then
+  COLOSSEUM_FLAG="--arena-colosseum"
+  DOORS_FLAG="--colosseum-doors"
+  MODE_DESC="STAGE 2: 2v2 COLOSSEUM + SWF DOORS"
+else
+  MODE_DESC="STAGE 3: 2v2 FULL 16-SCREEN BLUDRUT MAP"
+fi
+
+echo "======================================================"
+echo "⚙️  2v2 CTDE MAPPO Training Pipeline"
+echo "   - Mode         : $MODE_DESC"
+echo "   - Updates/Envs : $UPDATES updates x $ENVS envs (B=$((ENVS * 2)) agents) x $ROLLOUT_STEPS steps"
+echo "   - Target Kills : First to $KILLS kills"
+echo "   - LR / Ent / SP: $LR / $ENT_COEF / $SELFPLAY_PROB (warmup U$SELFPLAY_WARMUP)"
+echo "   - Warmstart    : ${WARMSTART_FILE:-None (Fresh)}"
+echo "   - Output Dir   : $OUTPUT_DIR"
+echo "   - Exec Mode    : $([ "$RUN_LOCAL" -eq 1 ] && echo "LOCAL" || echo "KAGGLE OFFLOAD")"
+echo "======================================================"
+
+if [ "$RUN_LOCAL" -eq 1 ]; then
+  "$PYTHON_BIN" -u sim/train_mappo_2v2.py \
+    $COLOSSEUM_FLAG $DOORS_FLAG \
+    --num-envs "$ENVS" \
+    --rollout-steps "$ROLLOUT_STEPS" \
+    --chunk-len "$CHUNK_LEN" \
+    --num-updates "$UPDATES" \
+    --target-kills "$KILLS" \
+    --lr "$LR" \
+    --gamma "$GAMMA" \
+    --ent-coef "$ENT_COEF" \
+    --selfplay-prob "$SELFPLAY_PROB" \
+    --selfplay-warmup "$SELFPLAY_WARMUP" \
+    --eval-interval "$EVAL_INTERVAL" \
+    --eval-eps "$EVAL_EPS" \
+    --seed "$SEED" \
+    --warmstart "$WARMSTART_FILE" \
+    --out-dir "$OUTPUT_DIR" \
+    --export-ts "$OUTPUT_DIR/weights_2v2.ts"
+  cp -f "$OUTPUT_DIR/weights_2v2.ts" src/ai/weights_2v2.ts
+  exit 0
+fi
+
+KAGGLE_BIN=".venv/bin/kaggle"
+[ -x "$KAGGLE_BIN" ] || KAGGLE_BIN="$(command -v kaggle)"
+
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR"
+cat > "$STAGE_DIR/kernel-metadata.json" << EOF
+{
+  "id": "$KERNEL_SLUG",
+  "title": "AQW PvP Training",
+  "code_file": "train_mappo_2v2_bundle.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}
+EOF
+
+"$PYTHON_BIN" - \
+  "$STAGE_DIR/train_mappo_2v2_bundle.py" \
+  "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
+  "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
+  "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" << 'PYEOF'
+import base64
+import pathlib
+import sys
+
+(
+    out_file, stage, updates, envs, rollout, chunk_len, kills,
+    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path
+) = sys.argv[1:]
+
+def strip_future(text: str) -> str:
+    return "\n".join(
+        l for l in text.splitlines()
+        if not l.strip().startswith("from __future__ import annotations")
+    )
+
+def slice_from_marker(path_str: str, marker: str) -> str:
+    lines = pathlib.Path(path_str).read_text(encoding="utf-8").splitlines()
+    idx = next(i for i, l in enumerate(lines) if marker in l) - 1
+    return "\n".join(lines[idx:])
+
+spec_json_b64 = base64.b64encode(pathlib.Path("sim/data/aqw_classes_spec.json").read_bytes()).decode("ascii")
+map_src = strip_future(pathlib.Path("sim/world/bludrut_map.py").read_text(encoding="utf-8"))
+mrm_src = strip_future(pathlib.Path("sim/combat/mrm.py").read_text(encoding="utf-8"))
+cls_src = slice_from_marker("sim/combat/classes.py", "CLASS_ORDER:")
+env_src = slice_from_marker("sim/bludrut_team_env.py", "1. CONSTANTS & DIMENSIONS")
+trn_src = slice_from_marker("sim/train_mappo_2v2.py", "1. DISCRETE MOVEMENT TABLES")
+# Strip the __main__ block from trn_src and replace with Kaggle entrypoint
+trn_src = trn_src.split('if __name__ == "__main__":')[0]
+
+ws_b64 = ""
+if ws_path and pathlib.Path(ws_path).is_file():
+    ws_b64 = base64.b64encode(pathlib.Path(ws_path).read_bytes()).decode("ascii")
+    print(f"[✓] Embedded warmstart ({len(ws_b64):,} chars base64)")
+
+stage_int = int(stage)
+arena_col = "True" if stage_int in (1, 2) else "False"
+col_doors = "True" if stage_int == 2 else "False"
+
+bundle = f'''#!/usr/bin/env python3
+"""AUTO-GENERATED SELF-CONTAINED 2v2 CTDE MAPPO KAGGLE BUNDLE"""
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import math
+import os
+import random
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+BASE_WEIGHTS_B64 = """{ws_b64}"""
+_SPEC_JSON_B64 = """{spec_json_b64}"""
+
+# ==============================================================================
+# MODULE 1: sim/world/bludrut_map.py
+# ==============================================================================
+{map_src}
+
+# ==============================================================================
+# MODULE 2: sim/combat/mrm.py
+# ==============================================================================
+{mrm_src}
+
+# ==============================================================================
+# MODULE 3: sim/combat/classes.py
+# ==============================================================================
+{cls_src}
+
+EMBEDDED_CLASSES_SPEC_JSON = base64.b64decode(_SPEC_JSON_B64).decode("utf-8")
+
+# ==============================================================================
+# MODULE 4: sim/bludrut_team_env.py
+# ==============================================================================
+{env_src}
+
+# ==============================================================================
+# MODULE 5: sim/train_mappo_2v2.py
+# ==============================================================================
+{trn_src}
+
+if __name__ == "__main__":
+    torch.set_num_threads(min(4, os.cpu_count() or 4))
+    parser = build_arg_parser()
+    cli = [
+        "--num-envs", "{envs}",
+        "--rollout-steps", "{rollout}",
+        "--chunk-len", "{chunk_len}",
+        "--num-updates", "{updates}",
+        "--target-kills", "{kills}",
+        "--lr", "{lr}",
+        "--gamma", "{gamma}",
+        "--ent-coef", "{ent_coef}",
+        "--selfplay-prob", "{sp_prob}",
+        "--selfplay-warmup", "{sp_warmup}",
+        "--eval-interval", "{eval_int}",
+        "--eval-eps", "{eval_eps}",
+        "--seed", "{seed}",
+        "--out-dir", ".",
+        "--export-ts", "weights_2v2.ts",
+    ]
+    if {arena_col}:
+        cli.append("--arena-colosseum")
+    if {col_doors}:
+        cli.append("--colosseum-doors")
+    args = parser.parse_args(cli)
+    train_mappo_2v2(args)
+'''
+
+pathlib.Path(out_file).write_text(bundle, encoding="utf-8")
+print(f"[✓] Generated self-contained 2v2 Kaggle bundle: {out_file} ({len(bundle.splitlines())} lines)")
+PYEOF
+
+echo "🚀 Pushing 2v2 MAPPO bundle to Kaggle ($KERNEL_SLUG)..."
+"$KAGGLE_BIN" kernels push -p "$STAGE_DIR"
+
+if [ "$PUSH_ONLY" -eq 1 ]; then
+  echo "✅ Pushed (--push-only). Check with: $KAGGLE_BIN kernels status $KERNEL_SLUG"
+  exit 0
+fi
+
+sleep 10
+while true; do
+  STATUS_OUTPUT=$("$KAGGLE_BIN" kernels status "$KERNEL_SLUG" 2>&1 || true)
+  echo "[$(date '+%H:%M:%S')] $STATUS_OUTPUT"
+  if echo "$STATUS_OUTPUT" | grep -qi "KernelWorkerStatus.COMPLETE"; then
+    echo "✅ 2v2 Training selesai di Kaggle!"
+    break
+  elif echo "$STATUS_OUTPUT" | grep -qi "KernelWorkerStatus.ERROR"; then
+    echo "❌ 2v2 Training GAGAL di Kaggle! Mengunduh log..."
+    "$KAGGLE_BIN" kernels output "$KERNEL_SLUG" -p "$OUTPUT_DIR" || true
+    rm -rf "$STAGE_DIR"
+    exit 1
+  fi
+  sleep 25
+done
+
+echo "📥 Mengunduh output artifact ke $OUTPUT_DIR..."
+"$KAGGLE_BIN" kernels output "$KERNEL_SLUG" -p "$OUTPUT_DIR"
+rm -rf "$STAGE_DIR"
+
+if [ -f "$OUTPUT_DIR/weights_2v2.ts" ]; then
+  cp -v "$OUTPUT_DIR/weights_2v2.ts" src/ai/weights_2v2.ts
+fi
+echo "✨ Selesai! Output tersimpan di $OUTPUT_DIR"

@@ -595,6 +595,12 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
         policy.load_state_dict(sd, strict=True)
         print(f"[✓] Loaded warmstart checkpoint: {args.warmstart}")
+    elif globals().get("BASE_WEIGHTS_B64"):
+        raw_bytes = base64.b64decode(globals()["BASE_WEIGHTS_B64"])
+        ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device)
+        sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        policy.load_state_dict(sd, strict=True)
+        print(f"[✓] Loaded embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
 
     optimizer = optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
@@ -675,8 +681,16 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     )
 
     for upd in range(1, args.num_updates + 1):
+        frac = (upd - 1) / max(1, args.num_updates - 1)
+        # Linear LR & Entropy annealing for crisp late-stage 2v2 coordination
+        cur_lr = args.lr * (1.0 - 0.65 * frac)
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
+        cur_ent_coef = args.ent_coef * (1.0 - 0.60 * frac)
+        cur_sp_prob = args.selfplay_prob if upd >= args.selfplay_warmup else 0.0
+
         # Refresh self-play snapshot periodically
-        if args.selfplay_prob > 0.0 and (upd == 1 or upd % 25 == 0):
+        if cur_sp_prob > 0.0 and (len(league_pool) == 0 or upd % 25 == 0):
             league_pool.append({k: v.detach().cpu().clone() for k, v in policy.state_dict().items()})
             opp_policy.load_state_dict(random.choice(list(league_pool)))
             opp_policy.eval()
@@ -801,7 +815,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         for s in range(team_size):
                             next_dones[ei * team_size + s] = 1.0
                             h_red[:, ei * team_size + s, :] = 0.0
-                        if random.random() < args.selfplay_prob and len(league_pool) > 0:
+                        if random.random() < cur_sp_prob and len(league_pool) > 0:
                             env_modes[ei] = "SelfPlay"
                         else:
                             env_modes[ei] = random.choice(archetypes)
@@ -899,7 +913,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 pg_loss = torch.max(pg1, pg2).mean()
                 vf_loss = 0.5 * ((new_val - s_ret[idx]) ** 2).mean()
                 ent_loss = ent.mean()
-                loss = pg_loss + args.vf_coef * vf_loss - args.ent_coef * ent_loss
+                loss = pg_loss + args.vf_coef * vf_loss - cur_ent_coef * ent_loss
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -932,9 +946,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             )
             score = 0.6 * ev["mean_wr"] + 0.4 * ev["min_wr"]
             print(
-                f"  [EVAL U{upd}] MeanWR={ev['mean_wr']*100:.1f}% MinWR={ev['min_wr']*100:.1f}% | "
+                f"  [EVAL U{upd}] MeanWR={ev['mean_wr']*100:.1f}% MinWR={ev['min_wr']*100:.1f}% "
+                f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% KP={ev['wr_KiteAndPoke']*100:.0f}%) | "
                 f"K/D={ev['blue_kills']:.1f}/{ev['red_kills']:.1f} | "
-                f"AllySupport={ev['ally_support_per_ep']:.1f}/ep CC={ev['cc_per_ep']:.1f}/ep"
+                f"AllySupport={ev['ally_support_per_ep']:.1f}/ep CC={ev['cc_per_ep']:.1f}/ep",
+                flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
             if score >= best_score:
@@ -962,7 +978,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--ent-coef", type=float, default=0.015)
     p.add_argument("--target-kl", type=float, default=0.025)
     p.add_argument("--selfplay-prob", type=float, default=0.35)
-    p.add_argument("--target-kills", type=int, default=6)
+    p.add_argument("--selfplay-warmup", type=int, default=100)
+    p.add_argument("--target-kills", type=int, default=3)
     p.add_argument("--arena-colosseum", action="store_true")
     p.add_argument("--colosseum-doors", action="store_true")
     p.add_argument("--blue-comp", type=str, default="")
