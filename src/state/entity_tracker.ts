@@ -16,6 +16,10 @@ export interface ActiveAura {
   durationRem: number;
   inDmgMult?: number;
   outDmgMult?: number;
+  isTaunt?: boolean;
+  sourceName?: string;
+  isBuffOrHot?: boolean;
+  isDebuff?: boolean;
 }
 
 export interface TrackedEntity {
@@ -29,6 +33,7 @@ export interface TrackedEntity {
   y: number;
   currentHp: number;
   maxHp: number;
+  shieldHp: number;      // Safeguard (intSG) damage absorb shield
   hp_norm: number;       // currentHp / maxHp [0.0, 1.0]
   mp_norm: number;       // mp / 100.0 [0.0, 1.0]
   sp_norm: number;       // sp / 100.0 [0.0, 1.0]
@@ -37,6 +42,8 @@ export interface TrackedEntity {
   activeAuras: Map<string, ActiveAura>;
   hardCcRem: number;     // Sisa durasi hard CC / stun (detik)
   isStunned: boolean;
+  tauntSourceName: string;
+  className: string;
   roleCategory: number;  // 0 = DPS/Warrior, 1 = Healer, 2 = Bard/Support
   timeSinceLastAction: number;
   lastSeenTs: number;
@@ -46,14 +53,31 @@ interface AuraMeta {
   cat?: string;
   inDmgMult?: number;
   outDmgMult?: number;
+  isTaunt?: boolean;
+  isBuffOrHot?: boolean;
+  isDebuff?: boolean;
 }
 
 const STATIC_AURA_CATALOG: Record<string, AuraMeta> = {
-  "on guard": { inDmgMult: 0.50 },
-  "prepared strike": { outDmgMult: 1.15 },
-  "inhibition": { outDmgMult: 0.70 },
-  "off balance": { cat: "stun" },
-  "imbalance": { cat: "stun" },
+  "on guard": { inDmgMult: 0.50, isBuffOrHot: true },
+  "prepared strike": { outDmgMult: 1.15, isBuffOrHot: true },
+  "inhibition": { outDmgMult: 0.70, isDebuff: true },
+  "off balance": { cat: "stun", isDebuff: true },
+  "imbalance": { cat: "stun", isDebuff: true },
+  "shadowblade": { isDebuff: true },
+  "shadowburn": { cat: "stun", isDebuff: true },
+  "thin air": { isBuffOrHot: true },
+  "safeguard": { isBuffOrHot: true },
+  "crushed": { outDmgMult: 0.85, inDmgMult: 1.10, isDebuff: true },
+  "focus": { isTaunt: true, isDebuff: true },
+  "searing heat": { isDebuff: true },
+  "cursed blood": { inDmgMult: 1.12, isDebuff: true },
+  "drums of war": { outDmgMult: 1.20, isBuffOrHot: true },
+  "healing reel": { isBuffOrHot: true },
+  "radiance": { isBuffOrHot: true },
+  "clear mind": { isBuffOrHot: true },
+  "crescendo": { isDebuff: true },
+  "dissonance": { outDmgMult: 0.85, isDebuff: true },
 };
 
 export class EntityTracker {
@@ -193,7 +217,10 @@ export class EntityTracker {
           this.setEntityPvpTeam(ent, uo.pvpTeam);
         }
         if (uo.strFrame) ent.cell = uo.strFrame;
-        if (uo.strClassName) ent.roleCategory = this.resolveRoleCategory(uo.strClassName);
+        if (uo.strClassName) {
+          ent.className = String(uo.strClassName);
+          ent.roleCategory = this.resolveRoleCategory(ent.className);
+        }
         if (typeof uo.intHPMax === "number" && uo.intHPMax > 0) ent.maxHp = uo.intHPMax;
         if (typeof uo.intHP === "number") {
           ent.currentHp = uo.intHP;
@@ -225,7 +252,8 @@ export class EntityTracker {
       this.entIdToName.set(ent.entId, uName);
     }
     if (data.strClassName) {
-      ent.roleCategory = this.resolveRoleCategory(data.strClassName);
+      ent.className = String(data.strClassName);
+      ent.roleCategory = this.resolveRoleCategory(ent.className);
     }
   }
 
@@ -242,7 +270,8 @@ export class EntityTracker {
         this.entIdToName.set(ent.entId, uName);
       }
       if (entry.data.strClassName) {
-        ent.roleCategory = this.resolveRoleCategory(entry.data.strClassName);
+        ent.className = String(entry.data.strClassName);
+        ent.roleCategory = this.resolveRoleCategory(ent.className);
       }
     }
   }
@@ -294,11 +323,16 @@ export class EntityTracker {
         }
         if (!ent.alive) {
           ent.currentHp = 0;
+          ent.shieldHp = 0;
           ent.hp_norm = 0.0;
           ent.hardCcRem = 0.0;
           ent.isStunned = false;
+          ent.tauntSourceName = "";
           ent.activeAuras.clear();
           this.recalculateAuras(ent);
+        }
+        if (typeof vObj.intSG === "number") {
+          ent.shieldHp = Math.max(0, vObj.intSG);
         }
         if (typeof vObj.intMP === "number") {
           ent.mp_norm = Math.min(1.0, Math.max(0.0, vObj.intMP / 100.0));
@@ -359,10 +393,13 @@ export class EntityTracker {
           const cat = String(a.cat ?? meta?.cat ?? "").toLowerCase();
           const dur = typeof a.dur === "number" ? a.dur : 4.0;
           let outDmg: number | undefined = meta?.outDmgMult;
-          if (typeof a.val === "number") {
+          if (nam === "safeguard" && typeof a.val === "number") {
+            ent.shieldHp = Math.max(ent.shieldHp, a.val);
+          } else if (typeof a.val === "number" && nam === "prepared strike") {
             outDmg = a.val;
           }
           const inDmg = meta?.inDmgMult;
+          const srcName = this.resolveTargetName(String(aEntry.cInf ?? "")) ?? undefined;
 
           ent.activeAuras.set(nam, {
             name: nam,
@@ -370,6 +407,10 @@ export class EntityTracker {
             durationRem: dur,
             outDmgMult: outDmg,
             inDmgMult: inDmg,
+            isTaunt: meta?.isTaunt,
+            sourceName: srcName,
+            isBuffOrHot: meta?.isBuffOrHot,
+            isDebuff: meta?.isDebuff,
           });
         }
       }
@@ -400,7 +441,10 @@ export class EntityTracker {
     }
 
     if (o.strFrame) ent.cell = o.strFrame;
-    if (o.strClassName) ent.roleCategory = this.resolveRoleCategory(o.strClassName);
+    if (o.strClassName) {
+      ent.className = String(o.strClassName);
+      ent.roleCategory = this.resolveRoleCategory(ent.className);
+    }
     if (typeof o.intHPMax === "number" && o.intHPMax > 0) ent.maxHp = o.intHPMax;
     if (typeof o.intHP === "number") {
       ent.currentHp = Math.max(0, o.intHP);
@@ -512,20 +556,29 @@ export class EntityTracker {
     let inMult = 1.0;
     let isStunned = false;
     let maxCc = 0.0;
+    let tauntSource = "";
 
     for (const aura of ent.activeAuras.values()) {
       if (aura.cat === "stun") {
         isStunned = true;
         maxCc = Math.max(maxCc, aura.durationRem);
       }
+      if (aura.isTaunt && aura.sourceName) {
+        tauntSource = aura.sourceName;
+      }
       if (aura.outDmgMult !== undefined) outMult *= aura.outDmgMult;
       if (aura.inDmgMult !== undefined) inMult *= aura.inDmgMult;
+    }
+
+    if (!ent.activeAuras.has("safeguard")) {
+      ent.shieldHp = 0;
     }
 
     ent.stats.outDmgMult = outMult;
     ent.stats.inDmgMult = inMult;
     ent.isStunned = isStunned;
     ent.hardCcRem = maxCc;
+    ent.tauntSourceName = tauntSource;
   }
 
   private getOrCreateEntity(uName: string): TrackedEntity {
@@ -542,6 +595,7 @@ export class EntityTracker {
         y: 0,
         currentHp: 8455,
         maxHp: 8455,
+        shieldHp: 0,
         hp_norm: 1.0,
         mp_norm: 1.0,
         sp_norm: 1.0,
@@ -557,6 +611,8 @@ export class EntityTracker {
         activeAuras: new Map(),
         hardCcRem: 0.0,
         isStunned: false,
+        tauntSourceName: "",
+        className: "",
         roleCategory: 0,
         timeSinceLastAction: 0.0,
         lastSeenTs: Date.now(),

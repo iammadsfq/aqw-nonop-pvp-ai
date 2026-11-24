@@ -1,0 +1,541 @@
+/**
+ * @file main_2v2.ts
+ * @description Entry-point script for 2v2 Non-OP BludrutBrawl in Turu with Pure RL Entity-Pointer MAPPO Policy.
+ * Supports all 5 legal 2v2 Non-OP classes (Battle Warrior, Battle Bard, Classic Ninja, Classic Defender, Classic Dragonlord).
+ * Run with:
+ *   ./scripts/run-turu-headless.sh --user <user> --server <server> --run-script src/main_2v2.ts
+ */
+
+import { bot } from "turu";
+import {
+  inferTeam2v2Decision,
+  loadTeamWeights,
+  resetTeamPolicyState,
+} from "./ai/nn_inference_2v2";
+import {
+  AQW_DEFAULT_WALK_SPEED,
+  AQW_SPRINT_STAMINA_COST,
+  AQW_SPRINT_WALK_SPEED,
+  ROOM_DOORS,
+  SCREEN_NAMES,
+  WALK_BOUNDS,
+  type DoorTriggerArea,
+} from "./config/constants";
+import { createMatchConfig } from "./config/match_config";
+import { EntityTracker } from "./state/entity_tracker";
+import { attachCombatTelemetryListeners } from "./telemetry/combat_recorder";
+import type { CombatDecision } from "./state/types";
+
+declare const process: { argv?: string[]; env?: Record<string, string> } | undefined;
+
+let lastSentWalkCell = "";
+let lastSentWalkX = -1;
+let lastSentWalkY = -1;
+let lastSentWalkSpeed = 0;
+let lastSentWalkTime = 0;
+let lastSentDoorCell = "";
+let lastSentDoorTime = 0;
+let lastSprintTime = 0;
+let lastStopSyncTime = 0;
+let lastLogTime = 0;
+let lastStandLogTime = 0;
+let lastLoggedReason = "";
+let currentCellTracker = "";
+
+let desyncSuspectUntil = 0;
+let wasStunned = false;
+
+let doorStuckTimer = 0;
+let doorTrackX = -1;
+let doorTrackY = -1;
+let isUnstucking = false;
+let unstuckSent = false;
+let unstuckUntil = 0;
+let unstuckTargetX = 488;
+let unstuckTargetY = 385;
+
+const GCD_MS = 1500;
+const lastSkillUseTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+let lastGcdTs = 0;
+
+function isSkillCooldownReady(skillIndex: number, now: number): boolean {
+  let haste = 0.15;
+  try {
+    const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
+    if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
+      haste = Math.min(0.5, Math.max(0.0, rawHaste));
+    }
+  } catch (_) {}
+
+  const effGcd = Math.max(750, GCD_MS * (1.0 - haste));
+  if (now - lastGcdTs < effGcd) return false;
+
+  let baseCd = 2000;
+  try {
+    const actions = bot.flash.get<any[] | null>("world.actions.active");
+    const act = Array.isArray(actions) ? actions[skillIndex] : null;
+    if (act) {
+      if (typeof act.cd === "number" && act.cd > 0) baseCd = act.cd;
+      const effCd = baseCd * (1.0 - haste);
+      if (typeof act.ts === "number" && act.ts > 0 && now - act.ts < effCd) return false;
+    }
+  } catch (_) {}
+
+  const effCd = baseCd * (1.0 - haste);
+  return now - (lastSkillUseTs[skillIndex] ?? 0) >= effCd;
+}
+
+function getCurrentTargetPlayerName(): string | null {
+  if (!bot.player.hasTarget) return null;
+  const rawTargetName =
+    bot.flash.get<string>("world.myAvatar.target.objData.strUsername") ??
+    bot.flash.get<string>("world.myAvatar.target.pnm");
+  return rawTargetName ? rawTargetName.toLowerCase() : null;
+}
+
+function getCurrentDoors(cell: string): readonly DoorTriggerArea[] {
+  if (!cell) return [];
+  if (ROOM_DOORS[cell]) return ROOM_DOORS[cell]!;
+  const canonical = SCREEN_NAMES.find((s) => s.toLowerCase() === cell.toLowerCase());
+  return canonical ? ROOM_DOORS[canonical] || [] : [];
+}
+
+function triggerMovement(
+  x: number,
+  y: number,
+  isSprint: boolean,
+  isStunned: boolean,
+  tracker: EntityTracker,
+  targetDoorCell?: string,
+  forceBypassDoorGuard = false
+): boolean {
+  if (isStunned) return false;
+
+  const now = Date.now();
+  const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
+  const inCombat = Boolean(bot.player.inCombat);
+  const safeSp = tracker.getSafeSelfSp(inCombat);
+
+  const intX = Math.round(x);
+  const intY = Math.round(y);
+  const distFromSelf = Math.hypot(intX - bot.player.x, intY - bot.player.y);
+  const targetDist = Math.hypot(intX - lastSentWalkX, intY - lastSentWalkY);
+  const currentCell = bot.player.cell;
+
+  if (
+    !forceBypassDoorGuard &&
+    targetDoorCell &&
+    isMoving &&
+    currentCell === lastSentWalkCell &&
+    lastSentDoorCell === targetDoorCell &&
+    now - lastSentDoorTime < 400
+  ) {
+    return false;
+  }
+
+  if (
+    !forceBypassDoorGuard &&
+    isMoving &&
+    currentCell === lastSentWalkCell &&
+    now - lastSprintTime < 450 &&
+    targetDist < 200
+  ) {
+    return false;
+  }
+
+  const spMargin = inCombat ? AQW_SPRINT_STAMINA_COST + 5 : AQW_SPRINT_STAMINA_COST;
+  const sprintCooldownOk = now - lastSprintTime >= 1500 || safeSp >= 95;
+  const canReallySprint =
+    !forceBypassDoorGuard &&
+    isSprint &&
+    sprintCooldownOk &&
+    safeSp >= spMargin &&
+    distFromSelf >= 110;
+  const targetSpeed = canReallySprint ? AQW_SPRINT_WALK_SPEED : AQW_DEFAULT_WALK_SPEED;
+
+  const sameDestination = currentCell === lastSentWalkCell && targetDist < 35;
+  const sameSpeed = targetSpeed === lastSentWalkSpeed;
+
+  if (!forceBypassDoorGuard && sameDestination && sameSpeed) {
+    if (isMoving) return false;
+    if (now - lastSentWalkTime < 250) return false;
+  }
+  if (!forceBypassDoorGuard && now - lastSentWalkTime < 120 && targetDist < 45) return false;
+
+  lastSentWalkCell = currentCell;
+  lastSentWalkX = intX;
+  lastSentWalkY = intY;
+  lastSentWalkSpeed = targetSpeed;
+  lastSentWalkTime = now;
+  if (targetDoorCell && !forceBypassDoorGuard) {
+    lastSentDoorCell = targetDoorCell;
+    lastSentDoorTime = now;
+  } else {
+    lastSentDoorCell = "";
+  }
+
+  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  try {
+    bot.send.packet(`%xt%zm%mv%${curRoom}%${intX}%${intY}%${targetSpeed}%`, "String");
+  } catch (_) {}
+
+  if (canReallySprint) {
+    lastSprintTime = now;
+    tracker.recordLocalSprintSpend();
+    try {
+      const flashSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP") ?? safeSp;
+      bot.flash.set("world.myAvatar.dataLeaf.intSP", Math.max(0, flashSp - AQW_SPRINT_STAMINA_COST));
+    } catch (_) {}
+    bot.flash.set("world.justRan", true);
+    bot.flash.set("world.rootClass.pDash", false);
+  } else {
+    bot.flash.set("world.justRan", false);
+    bot.flash.set("world.rootClass.pDash", false);
+  }
+
+  try {
+    bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", intX, intY, targetSpeed);
+  } catch (_) {}
+
+  return true;
+}
+
+function syncStopAtCurrentPos(isStunned: boolean): void {
+  const now = Date.now();
+  if (isStunned) return;
+  if (now - lastSprintTime < 300) return;
+  if (lastSentDoorCell && now - lastSentDoorTime < 400) return;
+  if (now - lastStopSyncTime < 250) return;
+
+  const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
+  if (!isMoving) return;
+
+  const curX = Math.round(Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, bot.player.x)));
+  const curY = Math.round(Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, bot.player.y)));
+  if (bot.player.cell === lastSentWalkCell && Math.hypot(curX - lastSentWalkX, curY - lastSentWalkY) < 40) {
+    return;
+  }
+
+  lastStopSyncTime = now;
+  lastSentWalkCell = bot.player.cell;
+  lastSentWalkX = curX;
+  lastSentWalkY = curY;
+  lastSentWalkSpeed = AQW_DEFAULT_WALK_SPEED;
+  lastSentWalkTime = now;
+  lastSentDoorCell = "";
+
+  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  try {
+    bot.send.packet(`%xt%zm%mv%${curRoom}%${curX}%${curY}%${AQW_DEFAULT_WALK_SPEED}%`, "String");
+    bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", curX, curY, AQW_DEFAULT_WALK_SPEED);
+  } catch (_) {}
+}
+
+function selectTargetInClient(targetName: string, tracker: EntityTracker): void {
+  const lower = targetName.toLowerCase();
+  const selfName = tracker.getSelf().username.toLowerCase();
+  const isAllyOrSelf =
+    lower === selfName || tracker.getAllies().some((a) => a.username.toLowerCase() === lower);
+
+  if (isAllyOrSelf) {
+    // Select friendly avatar for Defender's Oath / Bard buffs without initiating hostile attack
+    const allyEnt =
+      lower === selfName
+        ? tracker.getSelf()
+        : tracker.getAllies().find((a) => a.username.toLowerCase() === lower);
+    if (allyEnt && allyEnt.entId > 0) {
+      try {
+        bot.flash.callGameFunction("world.setTarget", `world.avatars.${allyEnt.entId}`);
+      } catch (_) {}
+    }
+    return;
+  }
+
+  const curTarget = getCurrentTargetPlayerName();
+  if (!bot.player.hasTarget || curTarget !== lower) {
+    bot.combat.attackPlayer(targetName);
+  }
+}
+
+function executeDecision2v2(
+  decision: CombatDecision,
+  isStunned: boolean,
+  tracker: EntityTracker
+): void {
+  const now = Date.now();
+  const movement = decision.movement;
+  const combatAction = decision.combatAction;
+
+  if (wasStunned && !isStunned) desyncSuspectUntil = now + 6000;
+  wasStunned = isStunned;
+
+  if (decision.targetName) {
+    selectTargetInClient(decision.targetName, tracker);
+  }
+
+  let execX = movement.targetX;
+  let execY = movement.targetY;
+  const doors = getCurrentDoors(bot.player.cell);
+
+  // 350ms Vertical/Center DoorSync Fail-Safe
+  const insideAnyDoor = doors.some(
+    (d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax
+  );
+  const nearTargetDoor = Boolean(
+    movement.targetCell &&
+      movement.type !== "STAND" &&
+      doors.some((d) => {
+        if (d.targetCell !== movement.targetCell) return false;
+        const cx = Math.min(d.xMax, Math.max(d.xMin, bot.player.x));
+        const cy = Math.min(d.yMax, Math.max(d.yMin, bot.player.y));
+        return Math.hypot(bot.player.x - cx, bot.player.y - cy) <= 130;
+      })
+  );
+
+  if ((insideAnyDoor || nearTargetDoor) && !isStunned && !isUnstucking) {
+    if (doorStuckTimer === 0) {
+      doorStuckTimer = now;
+      doorTrackX = bot.player.x;
+      doorTrackY = bot.player.y;
+    } else {
+      const moved = Math.hypot(bot.player.x - doorTrackX, bot.player.y - doorTrackY);
+      if (!insideAnyDoor && moved > 35) {
+        doorStuckTimer = now;
+        doorTrackX = bot.player.x;
+        doorTrackY = bot.player.y;
+      } else if (now - doorStuckTimer >= (now < desyncSuspectUntil ? 650 : 950)) {
+        isUnstucking = true;
+        unstuckSent = false;
+        unstuckUntil = now + 350;
+        const stuckDoor =
+          doors.find((d) => d.targetCell === movement.targetCell) ??
+          doors.find((d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax);
+        const doorCenterX = stuckDoor
+          ? stuckDoor.yMin >= 450
+            ? Math.round(Math.min(760, Math.max(200, bot.player.x)))
+            : Math.round(0.5 * (stuckDoor.xMin + stuckDoor.xMax))
+          : Math.round(Math.min(820, Math.max(140, bot.player.x + (bot.player.x > 488 ? -30 : 30))));
+        unstuckTargetX = doorCenterX;
+        unstuckTargetY = bot.player.y <= 315 ? 355 : bot.player.y >= 445 ? 415 : 380;
+        lastSentDoorCell = "";
+        lastSentWalkX = -1;
+        lastSentWalkY = -1;
+        bot.log(`[DoorSync] Mundur 350ms ke (${unstuckTargetX}, ${unstuckTargetY})`);
+      }
+    }
+  } else if (!isUnstucking) {
+    doorStuckTimer = 0;
+  }
+
+  let execMoveType = movement.type;
+  let forceBypassDoorGuard = false;
+  let skipMoveThisTick = false;
+  if (isUnstucking) {
+    if (now < unstuckUntil) {
+      if (!unstuckSent) {
+        execX = unstuckTargetX;
+        execY = unstuckTargetY;
+        execMoveType = "WALK";
+        forceBypassDoorGuard = true;
+        unstuckSent = true;
+      } else {
+        skipMoveThisTick = true;
+      }
+    } else {
+      isUnstucking = false;
+      unstuckSent = false;
+      doorStuckTimer = 0;
+      lastSentDoorCell = "";
+      lastSentWalkX = -1;
+      lastSentWalkY = -1;
+    }
+  }
+
+  // Combat Execution FIRST
+  if (combatAction === "USE_SKILL_1") {
+    bot.skills.useSkill(1);
+    lastSkillUseTs[1] = now;
+    lastGcdTs = now;
+  } else if (combatAction === "USE_SKILL_2") {
+    bot.skills.useSkill(2);
+    lastSkillUseTs[2] = now;
+    lastGcdTs = now;
+  } else if (combatAction === "USE_SKILL_3") {
+    bot.skills.useSkill(3);
+    lastSkillUseTs[3] = now;
+    lastGcdTs = now;
+  } else if (combatAction === "USE_SKILL_4") {
+    bot.skills.useSkill(4);
+    lastSkillUseTs[4] = now;
+    lastGcdTs = now;
+  }
+
+  if (!skipMoveThisTick) {
+    if (execMoveType !== "STAND") {
+      triggerMovement(
+        execX, execY, execMoveType === "SPRINT", isStunned, tracker,
+        isUnstucking ? undefined : movement.targetCell, forceBypassDoorGuard
+      );
+    } else if (!isStunned) {
+      syncStopAtCurrentPos(isStunned);
+    }
+  }
+
+  if (combatAction !== "NONE" || movement.type !== "STAND") {
+    const logKey = `${combatAction}|${movement.type}|${decision.targetName ?? ""}`;
+    if (logKey !== lastLoggedReason || now - lastLogTime >= 1000) {
+      lastLoggedReason = logKey;
+      lastLogTime = now;
+      bot.log(decision.reason);
+    }
+  } else if (now - lastStandLogTime >= 2000) {
+    lastStandLogTime = now;
+    const safeSp = tracker.getSafeSelfSp(Boolean(bot.player.inCombat));
+    bot.log(`${decision.reason} | SafeSP:${Math.round(safeSp)}${isStunned ? " [STUNNED]" : ""}`);
+  }
+}
+
+export default async function main(): Promise<void> {
+  try {
+    const rawArgs = typeof process !== "undefined" && process.argv ? process.argv : [];
+    const teamArg =
+      rawArgs.find((a) => a.startsWith("--team="))?.split("=")[1]?.toLowerCase() ??
+      (rawArgs.includes("--red") || rawArgs.includes("red") ? "red" : undefined) ??
+      (rawArgs.includes("--blue") || rawArgs.includes("blue") ? "blue" : undefined) ??
+      (typeof process !== "undefined" && process.env?.AQW_TEAM ? process.env.AQW_TEAM.toLowerCase() : undefined);
+
+    let isRedTeam = teamArg === "red";
+    let safezoneCell = isRedTeam ? "Enter1" : "Enter0";
+    let combatCell = isRedTeam ? "Morale1C" : "Morale0C";
+
+    const config = createMatchConfig("2v2", {
+      mapName: "bludrutbrawl",
+      combatCell,
+      safezoneCell,
+    });
+
+    bot.log(`[MAPPO 2v2] Menginisialisasi match 2v2 Bludrut Brawl untuk Tim ${isRedTeam ? "RED" : "BLUE"}...`);
+    while (!bot.player.loggedIn || !bot.player.loaded) bot.sleep(500);
+
+    bot.options.infiniteRange = false;
+    bot.options.aggroMonsters = false;
+    bot.options.aggroAllMonsters = false;
+    bot.options.attackWithoutTarget = false;
+
+    loadTeamWeights();
+    const tracker = new EntityTracker();
+
+    if (bot.map.name.toLowerCase() !== "bludrutbrawl") {
+      const joinCell = isRedTeam ? "Enter1" : "Enter0";
+      bot.map.join("bludrutbrawl-99999", joinCell, "Spawn");
+      bot.wait.forMapLoad("bludrutbrawl", 30);
+      bot.sleep(1000);
+    }
+
+    attachCombatTelemetryListeners();
+
+    const serverPvpTeam =
+      bot.flash.get<number>("world.myAvatar.objData.pvpTeam") ??
+      bot.flash.get<number>("world.myAvatar.pvpTeam");
+    if (serverPvpTeam === 1 || bot.player.cell.toLowerCase() === "enter1" || bot.player.cell.includes("1")) {
+      isRedTeam = true;
+      safezoneCell = "Enter1";
+      combatCell = "Morale1C";
+    } else {
+      isRedTeam = false;
+      safezoneCell = "Enter0";
+      combatCell = "Morale0C";
+    }
+    config.safezoneCell = safezoneCell;
+    config.combatCell = combatCell;
+
+    const detectedClass =
+      bot.flash.get<string>("world.myAvatar.objData.strClassName") ?? "Battle Warrior";
+    bot.log(`[TeamSync 2v2] Tim: ${isRedTeam ? "RED" : "BLUE"} | Safezone: ${safezoneCell} | Class: ${detectedClass}`);
+
+    let oocTimer = 10.0;
+    let lastLoopTs = Date.now();
+    let isResting = false;
+
+    while (!bot.shouldExit) {
+      const now = Date.now();
+      const dt = Math.max(0.001, (now - lastLoopTs) / 1000.0);
+      lastLoopTs = now;
+
+      if (!bot.player.alive) {
+        isResting = false;
+        oocTimer = 10.0;
+        lastSprintTime = 0;
+        resetTeamPolicyState();
+        bot.sleep(500);
+        continue;
+      }
+
+      tracker.tick(dt);
+      oocTimer = bot.player.inCombat ? 0.0 : Math.min(12.0, oocTimer + dt);
+
+      const curCell = bot.player.cell;
+      if (curCell.toLowerCase() !== currentCellTracker.toLowerCase()) {
+        bot.log(`[ScreenTransition] Memasuki room: ${curCell}`);
+        try {
+          bot.flash.callGameFunction("world.myAvatar.pMC.stopWalking");
+        } catch (_) {}
+        lastSentWalkCell = "";
+        lastSentWalkX = -1;
+        lastSentWalkY = -1;
+        lastSentDoorCell = "";
+        lastSentDoorTime = 0;
+        lastSprintTime = 0;
+        currentCellTracker = curCell;
+        doorStuckTimer = 0;
+        isUnstucking = false;
+        bot.sleep(150);
+      }
+
+      const inMySafezone = curCell.toLowerCase() === safezoneCell.toLowerCase();
+      const hpPct = bot.player.maxHealth > 0 ? bot.player.health / bot.player.maxHealth : 1.0;
+      if (inMySafezone) {
+        if (hpPct < 0.99) {
+          if (!isResting) {
+            isResting = true;
+            try {
+              bot.flash.callGameFunction("world.myAvatar.pMC.stopWalking");
+            } catch (_) {}
+            bot.player.rest(true);
+          }
+          bot.sleep(200);
+          continue;
+        } else if (isResting) {
+          isResting = false;
+          resetTeamPolicyState();
+        }
+      } else {
+        isResting = false;
+      }
+
+      const skillsReady = [
+        isSkillCooldownReady(1, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(2, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(3, now) ? 1.0 : 0.0,
+        isSkillCooldownReady(4, now) ? 1.0 : 0.0,
+      ];
+
+      const curClassName =
+        bot.flash.get<string>("world.myAvatar.objData.strClassName") ?? detectedClass;
+      const decision = inferTeam2v2Decision(
+        tracker,
+        curClassName,
+        skillsReady,
+        bot.player.inCombat,
+        oocTimer,
+        0.0
+      );
+
+      executeDecision2v2(decision, tracker.getSelf().isStunned, tracker);
+      bot.sleep(100);
+    }
+  } catch (e) {
+    bot.log(`[FATAL 2v2] ${e instanceof Error ? e.stack : String(e)}`);
+    throw e;
+  }
+}
