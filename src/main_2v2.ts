@@ -55,8 +55,8 @@ let unstuckTargetX = 488;
 let unstuckTargetY = 385;
 
 const GCD_MS = 1500;
-const lastSkillUseTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
-let lastGcdTs = 0;
+const SKILL_ATTEMPT_DEBOUNCE_MS = 250;
+const lastSkillAttemptTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
 let lastAttackCallTs = 0;
 let lastAttackTarget = "";
 let cachedCurRoom = 1;
@@ -67,7 +67,13 @@ let cachedActionsSnapshot: any[] | null = null;
 let cachedActionsTs = 0;
 
 // Baca $tha dan world.actions.active secara hemat (0 IPC saat GCD atau cache masih segar!)
-function getSkillsReadySnapshot(now: number, enemyInSameRoom: boolean): number[] {
+// Cooldown & GCD HANYA dikunci jika %gar% benar-benar terkirim ke server (tracker.getConfirmedSkillTs),
+// sehingga cast gagal (e.g. target geser 5px keluar dy<=32) tidak pernah kena Fake Cooldown Lockout 10-30 detik!
+function getSkillsReadySnapshot(
+  now: number,
+  enemyInSameRoom: boolean,
+  tracker: EntityTracker
+): { ready: number[]; cdFracs: number[] } {
   if (now - cachedHasteTs >= 1500) {
     cachedHasteTs = now;
     try {
@@ -79,9 +85,8 @@ function getSkillsReadySnapshot(now: number, enemyInSameRoom: boolean): number[]
   }
 
   const effGcd = Math.max(750, GCD_MS * (1.0 - cachedHaste));
-  if (now - lastGcdTs < effGcd) {
-    return [0.0, 0.0, 0.0, 0.0];
-  }
+  const confirmedGcdTs = tracker.getConfirmedGcdTs();
+  const inGcd = confirmedGcdTs > 0 && now - confirmedGcdTs < effGcd;
 
   // Refresh array world.actions.active tiap 250ms saat combat, atau 1000ms saat jalan cross-room
   const actionsTtl = enemyInSameRoom ? 250 : 1000;
@@ -94,24 +99,31 @@ function getSkillsReadySnapshot(now: number, enemyInSameRoom: boolean): number[]
   }
 
   const ready: number[] = [0.0, 0.0, 0.0, 0.0];
+  const cdFracs: number[] = [0.0, 0.0, 0.0, 0.0];
   for (let skillIndex = 1; skillIndex <= 4; skillIndex++) {
     let baseCd = 2000;
-    let flashReady = true;
+    let remMs = 0;
     const act = cachedActionsSnapshot ? cachedActionsSnapshot[skillIndex] : null;
     if (act) {
       const parsedCd = typeof act.cd === "number" ? act.cd : Number(act.cd);
       if (!Number.isNaN(parsedCd) && parsedCd > 0) baseCd = parsedCd;
-      const effCd = baseCd * (1.0 - cachedHaste);
+    }
+    const effCd = Math.max(500, baseCd * (1.0 - cachedHaste));
+    if (act) {
       const parsedTs = typeof act.ts === "number" ? act.ts : Number(act.ts);
       if (!Number.isNaN(parsedTs) && parsedTs > 0 && now - parsedTs < effCd) {
-        flashReady = false;
+        remMs = Math.max(remMs, effCd - (now - parsedTs));
       }
     }
-    const effCd = baseCd * (1.0 - cachedHaste);
-    const localReady = now - (lastSkillUseTs[skillIndex] ?? 0) >= effCd;
-    ready[skillIndex - 1] = flashReady && localReady ? 1.0 : 0.0;
+    const confirmedTs = tracker.getConfirmedSkillTs(skillIndex);
+    if (confirmedTs > 0 && now - confirmedTs < effCd) {
+      remMs = Math.max(remMs, effCd - (now - confirmedTs));
+    }
+    cdFracs[skillIndex - 1] = Math.min(1.0, Math.max(0.0, remMs / effCd));
+    const attemptOk = now - (lastSkillAttemptTs[skillIndex] ?? 0) >= SKILL_ATTEMPT_DEBOUNCE_MS;
+    ready[skillIndex - 1] = !inGcd && remMs <= 0 && attemptOk ? 1.0 : 0.0;
   }
-  return ready;
+  return { ready, cdFracs };
 }
 
 function getCurrentTargetPlayerName(): string | null {
@@ -135,6 +147,7 @@ function triggerMovement(
   isSprint: boolean,
   isStunned: boolean,
   tracker: EntityTracker,
+  enemyInSameRoom: boolean,
   targetDoorCell?: string,
   forceBypassDoorGuard = false
 ): boolean {
@@ -194,20 +207,20 @@ function triggerMovement(
     if (now - lastSentWalkTime < 300) return false;
   }
 
-  // Anti-spam %mv%: jika masih berjalan ke arah yang searah (cosSim > 0.85) & masih jauh dari tujuan lama (>60px),
-  // jangan kirim ulang %mv% tiap 100ms hanya karena self.x bergeser! (Hemat ~75% paket socket & Flash walkTo!)
+  // Adaptive anti-spam %mv%: agresif saat same-room duel (110ms belok / 200ms searah), hemat saat cross-room (220ms / 450ms)
+  const straightThrottleMs = enemyInSameRoom ? 200 : 450;
+  const turnThrottleMs = enemyInSameRoom ? 110 : 220;
   if (!forceBypassDoorGuard && sameSpeed && isMoving && currentCell === lastSentWalkCell) {
     const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
     if (remOld > 60 && distFromSelf > 20) {
       const cosSim =
         ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /
         (distFromSelf * remOld);
-      if (cosSim > 0.85 && now - lastSentWalkTime < 450) {
+      if (cosSim > 0.85 && now - lastSentWalkTime < straightThrottleMs) {
         return false;
       }
     }
-    // Hard minimum 220ms antar paket %mv% pada speed yang sama agar tidak banjir socket AQW
-    if (now - lastSentWalkTime < 220) {
+    if (now - lastSentWalkTime < turnThrottleMs) {
       return false;
     }
   }
@@ -338,7 +351,8 @@ function executeDecision2v2(
   decision: CombatDecision,
   isStunned: boolean,
   tracker: EntityTracker,
-  isRangedClass: boolean
+  isRangedClass: boolean,
+  enemyInSameRoom: boolean
 ): void {
   const now = Date.now();
   const movement = decision.movement;
@@ -439,29 +453,25 @@ function executeDecision2v2(
     }
   }
 
-  // Combat Execution FIRST
+  // Combat Execution FIRST (hanya catat attempt debounce 250ms; full CD/GCD dicatat via packetSent %gar%!)
   if (combatAction === "USE_SKILL_1") {
     bot.skills.useSkill(1);
-    lastSkillUseTs[1] = now;
-    lastGcdTs = now;
+    lastSkillAttemptTs[1] = now;
   } else if (combatAction === "USE_SKILL_2") {
     bot.skills.useSkill(2);
-    lastSkillUseTs[2] = now;
-    lastGcdTs = now;
+    lastSkillAttemptTs[2] = now;
   } else if (combatAction === "USE_SKILL_3") {
     bot.skills.useSkill(3);
-    lastSkillUseTs[3] = now;
-    lastGcdTs = now;
+    lastSkillAttemptTs[3] = now;
   } else if (combatAction === "USE_SKILL_4") {
     bot.skills.useSkill(4);
-    lastSkillUseTs[4] = now;
-    lastGcdTs = now;
+    lastSkillAttemptTs[4] = now;
   }
 
   if (!skipMoveThisTick) {
     if (execMoveType !== "STAND") {
       triggerMovement(
-        execX, execY, execMoveType === "SPRINT", isStunned, tracker,
+        execX, execY, execMoveType === "SPRINT", isStunned, tracker, enemyInSameRoom,
         isUnstucking ? undefined : movement.targetCell, forceBypassDoorGuard
       );
     } else if (!isStunned) {
@@ -615,7 +625,7 @@ export default async function main(): Promise<void> {
       }
 
       const enemyInSameRoom = Boolean(tracker.getSameCellOpponent());
-      const skillsReady = getSkillsReadySnapshot(now, enemyInSameRoom);
+      const { ready: skillsReady } = getSkillsReadySnapshot(now, enemyInSameRoom, tracker);
 
       if (now - lastClassCheckTs >= 3000) {
         lastClassCheckTs = now;
@@ -634,7 +644,7 @@ export default async function main(): Promise<void> {
         0.0
       );
 
-      executeDecision2v2(decision, tracker.getSelf().isStunned, tracker, isRangedClass);
+      executeDecision2v2(decision, tracker.getSelf().isStunned, tracker, isRangedClass, enemyInSameRoom);
       bot.sleep(100);
     }
   } catch (e) {

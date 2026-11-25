@@ -65,49 +65,69 @@ const SKILL_COOLDOWNS: Record<number, number> = {
   4: 30000,  // S4 On Guard (30.0s)
 };
 const GCD_MS = 1500;
+const SKILL_ATTEMPT_DEBOUNCE_MS = 250;
+const lastSkillAttemptTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+let cachedCurRoom = 1;
+let cachedCurRoomTs = 0;
+let cachedHaste = 0.1327;
+let cachedHasteTs = 0;
+let cachedActionsSnapshot: any[] | null = null;
+let cachedActionsTs = 0;
 
-const lastSkillUseTs: Record<number, number> = {
-  0: 0,
-  1: 0,
-  2: 0,
-  3: 0,
-  4: 0,
-};
-let lastGcdTs = 0;
-
-function isSkillCooldownReady(skillIndex: number, now: number): boolean {
-  let haste = 0.1327;
-  try {
-    const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
-    if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
-      haste = Math.min(0.5, Math.max(0.0, rawHaste));
-    }
-  } catch (_) {}
-
-  const effGcd = Math.max(750, GCD_MS * (1.0 - haste));
-  if (now - lastGcdTs < effGcd) {
-    return false;
+function getSkillsReadySnapshot1v1(
+  now: number,
+  enemyInSameRoom: boolean,
+  tracker: EntityTracker
+): number[] {
+  if (now - cachedHasteTs >= 1500) {
+    cachedHasteTs = now;
+    try {
+      const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
+      if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
+        cachedHaste = Math.min(0.5, Math.max(0.0, rawHaste));
+      }
+    } catch (_) {}
   }
 
-  let baseCd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
-  try {
-    const actions = bot.flash.get<any[] | null>("world.actions.active");
-    const act = Array.isArray(actions) ? actions[skillIndex] : null;
+  const effGcd = Math.max(750, GCD_MS * (1.0 - cachedHaste));
+  const confirmedGcdTs = tracker.getConfirmedGcdTs();
+  if (confirmedGcdTs > 0 && now - confirmedGcdTs < effGcd) {
+    return [0.0, 0.0, 0.0, 0.0];
+  }
+
+  const actionsTtl = enemyInSameRoom ? 250 : 1000;
+  if (!cachedActionsSnapshot || now - cachedActionsTs >= actionsTtl) {
+    cachedActionsTs = now;
+    try {
+      const raw = bot.flash.get<any[] | null>("world.actions.active");
+      if (Array.isArray(raw)) cachedActionsSnapshot = raw;
+    } catch (_) {}
+  }
+
+  const ready: number[] = [0.0, 0.0, 0.0, 0.0];
+  for (let skillIndex = 1; skillIndex <= 4; skillIndex++) {
+    let baseCd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
+    let remMs = 0;
+    const act = cachedActionsSnapshot ? cachedActionsSnapshot[skillIndex] : null;
     if (act) {
-      if (typeof act.cd === "number" && act.cd > 0) {
-        baseCd = act.cd;
-      }
-      const effCd = baseCd * (1.0 - haste);
-      // Cek Flash timestamp `ts` (ms sejak terakhir dipakai) bila valid
-      if (typeof act.ts === "number" && act.ts > 0 && now - act.ts < effCd) {
-        return false;
+      const parsedCd = typeof act.cd === "number" ? act.cd : Number(act.cd);
+      if (!Number.isNaN(parsedCd) && parsedCd > 0) baseCd = parsedCd;
+    }
+    const effCd = Math.max(500, baseCd * (1.0 - cachedHaste));
+    if (act) {
+      const parsedTs = typeof act.ts === "number" ? act.ts : Number(act.ts);
+      if (!Number.isNaN(parsedTs) && parsedTs > 0 && now - parsedTs < effCd) {
+        remMs = Math.max(remMs, effCd - (now - parsedTs));
       }
     }
-  } catch (_) {}
-
-  const effCd = baseCd * (1.0 - haste);
-  const lastUsed = lastSkillUseTs[skillIndex] ?? 0;
-  return now - lastUsed >= effCd;
+    const confirmedTs = tracker.getConfirmedSkillTs(skillIndex);
+    if (confirmedTs > 0 && now - confirmedTs < effCd) {
+      remMs = Math.max(remMs, effCd - (now - confirmedTs));
+    }
+    const attemptOk = now - (lastSkillAttemptTs[skillIndex] ?? 0) >= SKILL_ATTEMPT_DEBOUNCE_MS;
+    ready[skillIndex - 1] = remMs <= 0 && attemptOk ? 1.0 : 0.0;
+  }
+  return ready;
 }
 
 function getCurrentTargetPlayerName(): string | null {
@@ -139,6 +159,7 @@ function triggerMovement(
   isSprint: boolean,
   isStunned: boolean,
   tracker: EntityTracker,
+  enemyInSameRoom: boolean,
   targetDoorCell?: string,
   forceBypassDoorGuard: boolean = false
 ): boolean {
@@ -210,18 +231,20 @@ function triggerMovement(
     if (now - lastSentWalkTime < 300) return false;
   }
 
-  // Anti-spam %mv% (hemat ~75% paket socket & Flash walkTo saat berjalan searah)
+  // Adaptive anti-spam %mv%: agresif saat same-room duel (110ms belok / 200ms searah), hemat saat cross-room (220ms / 450ms)
+  const straightThrottleMs = enemyInSameRoom ? 200 : 450;
+  const turnThrottleMs = enemyInSameRoom ? 110 : 220;
   if (!forceBypassDoorGuard && sameSpeed && isMoving && currentCell === lastSentWalkCell) {
     const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
     if (remOld > 60 && distFromSelf > 20) {
       const cosSim =
         ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /
         (distFromSelf * remOld);
-      if (cosSim > 0.85 && now - lastSentWalkTime < 450) {
+      if (cosSim > 0.85 && now - lastSentWalkTime < straightThrottleMs) {
         return false;
       }
     }
-    if (now - lastSentWalkTime < 220) {
+    if (now - lastSentWalkTime < turnThrottleMs) {
       return false;
     }
   }
@@ -238,7 +261,12 @@ function triggerMovement(
     lastSentDoorCell = "";
   }
 
-  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  if (now - cachedCurRoomTs >= 2000) {
+    cachedCurRoomTs = now;
+    const r = bot.flash.get<number>("world.curRoom");
+    if (typeof r === "number" && r > 0) cachedCurRoom = r;
+  }
+  const curRoom = cachedCurRoom;
   try {
     bot.send.packet(`%xt%zm%mv%${curRoom}%${intX}%${intY}%${targetSpeed}%`, "String");
   } catch (_) {}
@@ -315,7 +343,8 @@ function syncStopAtCurrentPos(isStunned: boolean): void {
 function executeDecision(
   decision: CombatDecision,
   isStunned: boolean,
-  tracker: EntityTracker
+  tracker: EntityTracker,
+  enemyInSameRoom: boolean
 ): void {
   const now = Date.now();
   const movement = decision.movement;
@@ -443,7 +472,7 @@ function executeDecision(
     }
   }
 
-  // 4. Combat Execution FIRST (sebelum movement agar skill tidak telat jika target bergerak)
+  // 4. Combat Execution FIRST (hanya catat attempt debounce 250ms; full CD/GCD dicatat via packetSent %gar%!)
   switch (combatAction) {
     case "NONE":
       break;
@@ -456,27 +485,23 @@ function executeDecision(
       } else {
         bot.skills.useSkill(0);
       }
-      lastSkillUseTs[0] = now;
+      lastSkillAttemptTs[0] = now;
       break;
     case "USE_SKILL_1":
       bot.skills.useSkill(1);
-      lastSkillUseTs[1] = now;
-      lastGcdTs = now;
+      lastSkillAttemptTs[1] = now;
       break;
     case "USE_SKILL_2":
       bot.skills.useSkill(2);
-      lastSkillUseTs[2] = now;
-      lastGcdTs = now;
+      lastSkillAttemptTs[2] = now;
       break;
     case "USE_SKILL_3":
       bot.skills.useSkill(3);
-      lastSkillUseTs[3] = now;
-      lastGcdTs = now;
+      lastSkillAttemptTs[3] = now;
       break;
     case "USE_SKILL_4":
       bot.skills.useSkill(4);
-      lastSkillUseTs[4] = now;
-      lastGcdTs = now;
+      lastSkillAttemptTs[4] = now;
       break;
   }
 
@@ -489,6 +514,7 @@ function executeDecision(
         execMoveType === "SPRINT",
         isStunned,
         tracker,
+        enemyInSameRoom,
         isUnstucking ? undefined : movement.targetCell,
         forceBypassDoorGuard
       );
@@ -711,12 +737,8 @@ export default async function main(): Promise<void> {
       }
 
       // E. Status Kesiapan Skill Murni [S1..S4] (AA berjalan otomatis saat target engaged)
-      const skillsReady = [
-        isSkillCooldownReady(1, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(2, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(3, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(4, now) ? 1.0 : 0.0,
-      ];
+      const enemyInSameRoom = Boolean(oppInRoom);
+      const skillsReady = getSkillsReadySnapshot1v1(now, enemyInSameRoom, tracker);
 
       // F. Pure RL Forward Inference (Deterministic)
       const decision = inferBattleWarriorDecision(
@@ -730,7 +752,7 @@ export default async function main(): Promise<void> {
 
       // G. Eksekusi Fisik Murni Tanpa Override Koordinat
       const selfEntity = tracker.getSelf();
-      executeDecision(decision, selfEntity.isStunned, tracker);
+      executeDecision(decision, selfEntity.isStunned, tracker, enemyInSameRoom);
 
       bot.sleep(100); // 10 Hz cycle tick
     }

@@ -14,9 +14,8 @@ export interface ActiveAura {
   name: string;
   cat?: string;
   durationRem: number;
-  inDmgMult?: number;
-  outDmgMult?: number;
-  isTaunt?: boolean;
+  inDmgDelta?: number;
+  outDmgDelta?: number;
   sourceName?: string;
   isBuffOrHot?: boolean;
   isDebuff?: boolean;
@@ -31,6 +30,11 @@ export interface TrackedEntity {
   cell: string;
   x: number;
   y: number;
+  vx: number;            // EMA velocity X (px/sec)
+  vy: number;            // EMA velocity Y (px/sec)
+  prevX: number;
+  prevY: number;
+  prevCell: string;
   currentHp: number;
   maxHp: number;
   shieldHp: number;      // Safeguard (intSG) damage absorb shield
@@ -42,7 +46,7 @@ export interface TrackedEntity {
   activeAuras: Map<string, ActiveAura>;
   hardCcRem: number;     // Sisa durasi hard CC / stun (detik)
   isStunned: boolean;
-  tauntSourceName: string;
+  tauntSourceName: string; // Deprecated (Taunt has no effect in AQW PvP)
   className: string;
   roleCategory: number;  // 0 = DPS/Warrior, 1 = Healer, 2 = Bard/Support
   timeSinceLastAction: number;
@@ -51,33 +55,32 @@ export interface TrackedEntity {
 
 interface AuraMeta {
   cat?: string;
-  inDmgMult?: number;
-  outDmgMult?: number;
-  isTaunt?: boolean;
+  inDmgDelta?: number;   // Additive delta to $cai (verified: Warrior 0.9 + On Guard -0.50 = 0.40)
+  outDmgDelta?: number;  // Additive delta to $cao (verified: Bard 1.0 + Drums +0.20 = 1.20)
   isBuffOrHot?: boolean;
   isDebuff?: boolean;
 }
 
 const STATIC_AURA_CATALOG: Record<string, AuraMeta> = {
-  "on guard": { inDmgMult: 0.50, isBuffOrHot: true },
-  "prepared strike": { outDmgMult: 1.15, isBuffOrHot: true },
-  "inhibition": { outDmgMult: 0.70, isDebuff: true },
+  "on guard": { inDmgDelta: -0.50, isBuffOrHot: true },
+  "prepared strike": { outDmgDelta: 0.15, isBuffOrHot: true },
+  "inhibition": { outDmgDelta: -0.30, isDebuff: true },
   "off balance": { cat: "stun", isDebuff: true },
   "imbalance": { cat: "stun", isDebuff: true },
   "shadowblade": { isDebuff: true },
   "shadowburn": { cat: "stun", isDebuff: true },
   "thin air": { isBuffOrHot: true },
   "safeguard": { isBuffOrHot: true },
-  "crushed": { outDmgMult: 0.85, inDmgMult: 1.10, isDebuff: true },
-  "focus": { isTaunt: true, isDebuff: true },
+  "crushed": { outDmgDelta: -0.15, inDmgDelta: 0.10, isDebuff: true },
+  "focus": { isDebuff: true },
   "searing heat": { isDebuff: true },
-  "cursed blood": { inDmgMult: 1.12, isDebuff: true },
-  "drums of war": { outDmgMult: 1.20, isBuffOrHot: true },
+  "cursed blood": { inDmgDelta: 0.12, isDebuff: true },
+  "drums of war": { outDmgDelta: 0.20, isBuffOrHot: true },
   "healing reel": { isBuffOrHot: true },
   "radiance": { isBuffOrHot: true },
   "clear mind": { isBuffOrHot: true },
   "crescendo": { isDebuff: true },
-  "dissonance": { outDmgMult: 0.85, isDebuff: true },
+  "dissonance": { outDmgDelta: -0.15, isDebuff: true },
 };
 
 export class EntityTracker {
@@ -92,6 +95,9 @@ export class EntityTracker {
   private lastLocalSprintTs: number = 0;
   // Server-authoritative PvP in-combat tracking (bot.player.inCombat is always false in AQW PvP!)
   private lastCombatTs: number = 0;
+  // Server-confirmed skill cast timestamps from outgoing `%gar%` packets (eliminates Fake Cooldown Lockout!)
+  private confirmedSkillTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+  private confirmedGcdTs: number = 0;
   private selfLocalStats: CanonicalStats = {
     inDmgMult: 1.0,
     outDmgMult: 1.0,
@@ -100,6 +106,9 @@ export class EntityTracker {
     dodgeRate: 0.20,
     haste: 0.10,
   };
+  private selfBaseInDmgMult: number = 1.0;
+  private selfBaseOutDmgMult: number = 1.0;
+  private hasSelfStuStats: boolean = false;
 
   constructor() {
     this.initListeners();
@@ -154,6 +163,29 @@ export class EntityTracker {
           case "uotls":
             this.handleUotlsObj(dataObj);
             break;
+        }
+      } catch (_) {}
+    });
+
+    // Zero-IPC outgoing %gar% confirmation listener: only mark skill/GCD on cooldown when client actually transmits %gar%!
+    bot.events.on("packetSent", (rawPacket: string) => {
+      try {
+        if (typeof rawPacket !== "string" || !rawPacket.includes("%gar%")) return;
+        const now = Date.now();
+        if (rawPacket.includes("%a1>") || rawPacket.includes(",a1>")) {
+          this.confirmedSkillTs[1] = now;
+          this.confirmedGcdTs = now;
+        } else if (rawPacket.includes("%a2>") || rawPacket.includes(",a2>")) {
+          this.confirmedSkillTs[2] = now;
+          this.confirmedGcdTs = now;
+        } else if (rawPacket.includes("%a3>") || rawPacket.includes(",a3>")) {
+          this.confirmedSkillTs[3] = now;
+          this.confirmedGcdTs = now;
+        } else if (rawPacket.includes("%a4>") || rawPacket.includes(",a4>")) {
+          this.confirmedSkillTs[4] = now;
+          this.confirmedGcdTs = now;
+        } else if (rawPacket.includes("%aa>") || rawPacket.includes(",aa>")) {
+          this.confirmedSkillTs[0] = now;
         }
       } catch (_) {}
     });
@@ -288,12 +320,25 @@ export class EntityTracker {
   private handleStu(dataObj: any): void {
     if (!dataObj.sta) return;
     const s = dataObj.sta;
-    if (typeof s["$cai"] === "number") this.selfLocalStats.inDmgMult = s["$cai"];
-    let outMult = 1.0;
-    if (typeof s["$cao"] === "number") outMult = s["$cao"];
-    if (typeof s["$cpo"] === "number") outMult = Math.max(outMult, s["$cpo"]);
-    if (typeof s["$cmo"] === "number") outMult = Math.max(outMult, s["$cmo"]);
-    this.selfLocalStats.outDmgMult = outMult;
+    this.hasSelfStuStats = true;
+    const isFullSnapshot = typeof dataObj.wDPS === "number" || typeof s["$ap"] === "number";
+    if (typeof s["$cai"] === "number") {
+      this.selfLocalStats.inDmgMult = s["$cai"];
+      if (isFullSnapshot) this.selfBaseInDmgMult = s["$cai"];
+    }
+    if (
+      typeof s["$cao"] === "number" ||
+      typeof s["$cpo"] === "number" ||
+      typeof s["$cmo"] === "number"
+    ) {
+      let outMult = this.selfLocalStats.outDmgMult;
+      if (isFullSnapshot) outMult = 1.0;
+      if (typeof s["$cao"] === "number") outMult = s["$cao"];
+      if (typeof s["$cpo"] === "number") outMult = Math.max(outMult, s["$cpo"]);
+      if (typeof s["$cmo"] === "number") outMult = Math.max(outMult, s["$cmo"]);
+      this.selfLocalStats.outDmgMult = outMult;
+      if (isFullSnapshot) this.selfBaseOutDmgMult = outMult;
+    }
     if (typeof s["$cmc"] === "number") this.selfLocalStats.manaCostMult = s["$cmc"];
     if (typeof s["$tcr"] === "number") this.selfLocalStats.critRate = s["$tcr"];
     if (typeof s["$tdo"] === "number") this.selfLocalStats.dodgeRate = s["$tdo"];
@@ -418,22 +463,21 @@ export class EntityTracker {
           const meta = STATIC_AURA_CATALOG[nam];
           const cat = String(a.cat ?? meta?.cat ?? "").toLowerCase();
           const dur = typeof a.dur === "number" ? a.dur : 4.0;
-          let outDmg: number | undefined = meta?.outDmgMult;
+          let outDelta: number | undefined = meta?.outDmgDelta;
           if (nam === "safeguard" && typeof a.val === "number") {
             ent.shieldHp = Math.max(ent.shieldHp, a.val);
-          } else if (typeof a.val === "number" && nam === "prepared strike") {
-            outDmg = a.val;
+          } else if (typeof a.val === "number" && nam === "prepared strike" && a.val > 1.0) {
+            outDelta = a.val - 1.0;
           }
-          const inDmg = meta?.inDmgMult;
+          const inDelta = meta?.inDmgDelta;
           const srcName = this.resolveTargetName(String(aEntry.cInf ?? "")) ?? undefined;
 
           ent.activeAuras.set(nam, {
             name: nam,
             cat,
             durationRem: dur,
-            outDmgMult: outDmg,
-            inDmgMult: inDmg,
-            isTaunt: meta?.isTaunt,
+            outDmgDelta: outDelta,
+            inDmgDelta: inDelta,
             sourceName: srcName,
             isBuffOrHot: meta?.isBuffOrHot,
             isDebuff: meta?.isDebuff,
@@ -577,34 +621,44 @@ export class EntityTracker {
     }
   }
 
+  private getClassBaseMults(className: string): { baseIn: number; baseOut: number } {
+    const c = (className || "").toLowerCase();
+    if (c.includes("warrior")) return { baseIn: 0.9, baseOut: 1.1 };
+    if (c.includes("dragonlord")) return { baseIn: 0.9, baseOut: 1.15 };
+    if (c.includes("healer")) return { baseIn: 0.9, baseOut: 1.0 };
+    return { baseIn: 1.0, baseOut: 1.0 };
+  }
+
   private recalculateAuras(ent: TrackedEntity): void {
-    let outMult = 1.0;
-    let inMult = 1.0;
+    const isSelf = ent.username === this.myUsername;
+    const clsBase = this.getClassBaseMults(ent.className);
+    const baseIn = isSelf && this.hasSelfStuStats ? this.selfBaseInDmgMult : clsBase.baseIn;
+    const baseOut = isSelf && this.hasSelfStuStats ? this.selfBaseOutDmgMult : clsBase.baseOut;
+
+    let sumInDelta = 0.0;
+    let sumOutDelta = 0.0;
     let isStunned = false;
     let maxCc = 0.0;
-    let tauntSource = "";
 
     for (const aura of ent.activeAuras.values()) {
       if (aura.cat === "stun") {
         isStunned = true;
         maxCc = Math.max(maxCc, aura.durationRem);
       }
-      if (aura.isTaunt && aura.sourceName) {
-        tauntSource = aura.sourceName;
-      }
-      if (aura.outDmgMult !== undefined) outMult *= aura.outDmgMult;
-      if (aura.inDmgMult !== undefined) inMult *= aura.inDmgMult;
+      if (aura.outDmgDelta !== undefined) sumOutDelta += aura.outDmgDelta;
+      if (aura.inDmgDelta !== undefined) sumInDelta += aura.inDmgDelta;
     }
 
     if (!ent.activeAuras.has("safeguard")) {
       ent.shieldHp = 0;
     }
 
-    ent.stats.outDmgMult = outMult;
-    ent.stats.inDmgMult = inMult;
+    // Additive stacking verified against server `stu` packets (e.g. Warrior 0.9 + On Guard -0.50 = 0.40)
+    ent.stats.outDmgMult = Math.max(0.1, baseOut + sumOutDelta);
+    ent.stats.inDmgMult = Math.max(0.1, baseIn + sumInDelta);
     ent.isStunned = isStunned;
     ent.hardCcRem = maxCc;
-    ent.tauntSourceName = tauntSource;
+    ent.tauntSourceName = "";
   }
 
   private getOrCreateEntity(uName: string): TrackedEntity {
@@ -619,6 +673,11 @@ export class EntityTracker {
         cell: "",
         x: 0,
         y: 0,
+        vx: 0,
+        vy: 0,
+        prevX: 0,
+        prevY: 0,
+        prevCell: "",
         currentHp: 8455,
         maxHp: 8455,
         shieldHp: 0,
@@ -795,7 +854,35 @@ export class EntityTracker {
       if (uName !== this.myUsername) {
         ent.timeSinceLastAction += dtSec;
       }
+
+      // EMA entity velocity (vx, vy in px/sec) for reactive v3 pursuit & kiting
+      const safeDt = Math.max(0.05, Math.min(0.5, dtSec));
+      if (!ent.alive || !ent.cell || ent.prevCell !== ent.cell || (ent.prevX === 0 && ent.prevY === 0)) {
+        ent.vx = 0;
+        ent.vy = 0;
+      } else {
+        const instVx = Math.max(-650, Math.min(650, (ent.x - ent.prevX) / safeDt));
+        const instVy = Math.max(-650, Math.min(650, (ent.y - ent.prevY) / safeDt));
+        ent.vx = 0.5 * ent.vx + 0.5 * instVx;
+        ent.vy = 0.5 * ent.vy + 0.5 * instVy;
+      }
+      ent.prevX = ent.x;
+      ent.prevY = ent.y;
+      ent.prevCell = ent.cell;
     }
+  }
+
+  public getConfirmedSkillTs(skillIndex: number): number {
+    return this.confirmedSkillTs[skillIndex] ?? 0;
+  }
+
+  public getConfirmedGcdTs(): number {
+    return this.confirmedGcdTs;
+  }
+
+  public hasAura(ent: TrackedEntity | null | undefined, auraNameLower: string): boolean {
+    if (!ent) return false;
+    return ent.activeAuras.has(auraNameLower);
   }
 
   public recordLocalSprintSpend(): void {
