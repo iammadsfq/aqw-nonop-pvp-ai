@@ -835,8 +835,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         except zlib.error:
             pass
         ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device)
-        sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        sd = {k: v.float() if torch.is_floating_point(v) else v for k, v in sd.items()}
+        sd_raw = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        sd = {}
+        for k, v in sd_raw.items():
+            if isinstance(v, dict) and v.get("_q8"):
+                sd[k] = v["w"].float() * v["s"].float()
+            elif torch.is_floating_point(v):
+                sd[k] = v.float()
+            else:
+                sd[k] = v
         policy.load_state_dict(sd, strict=True)
         print(f"[✓] Loaded embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
 

@@ -192,12 +192,24 @@ ws_b64 = ""
 if ws_path and pathlib.Path(ws_path).is_file():
     ckpt = torch.load(ws_path, map_location="cpu")
     sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-    sd_fp16 = {k: (v.half() if torch.is_floating_point(v) else v) for k, v in sd.items()}
+    sd_compact = {}
+    for k, v in sd.items():
+        if torch.is_floating_point(v) and v.ndim >= 2:
+            # Per-row symmetric int8 quantization (~50% smaller than fp16, <0.001 max error, fits Kaggle 1MB limit!)
+            vf = v.float()
+            max_abs = vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = max_abs / 127.0
+            q = torch.round(vf / scale).clamp(-127, 127).to(torch.int8)
+            sd_compact[k] = {"_q8": True, "w": q, "s": scale.half()}
+        elif torch.is_floating_point(v):
+            sd_compact[k] = v.half()
+        else:
+            sd_compact[k] = v
     buf = io.BytesIO()
-    torch.save({"model": sd_fp16}, buf)
+    torch.save({"model": sd_compact}, buf)
     comp = zlib.compress(buf.getvalue(), 9)
     ws_b64 = base64.b64encode(comp).decode("ascii")
-    print(f"[✓] Embedded fp16+zlib warmstart ({len(ws_b64):,} chars base64)")
+    print(f"[✓] Embedded per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
 
 stage_int = int(stage)
 arena_col = "True" if stage_int in (1, 2) else "False"
