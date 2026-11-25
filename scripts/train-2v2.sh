@@ -34,6 +34,7 @@ EVAL_EPS=6
 SEED=42
 OUTPUT_NAME="mappo_2v2_stage1_v1"
 WARMSTART_FILE=""
+RESET_DOOR_WEIGHTS=0
 RUN_LOCAL=0
 PUSH_ONLY=0
 
@@ -55,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --seed) SEED="$2"; shift 2 ;;
     --out-name) OUTPUT_NAME="$2"; shift 2 ;;
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
+    --reset-door-weights) RESET_DOOR_WEIGHTS=1; shift 1 ;;
     --local) RUN_LOCAL=1; shift 1 ;;
     --push-only) PUSH_ONLY=1; shift 1 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
@@ -140,7 +142,7 @@ EOF
   "$STAGE_DIR/train_mappo_2v2_bundle.py" \
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
   "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
-  "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" << 'PYEOF'
+  "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" << 'PYEOF'
 import base64
 import io
 import pathlib
@@ -150,7 +152,7 @@ import torch
 
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
-    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path
+    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -266,6 +268,8 @@ if __name__ == "__main__":
         cli.append("--arena-colosseum")
     if {col_doors}:
         cli.append("--colosseum-doors")
+    if {int(reset_doors) == 1}:
+        cli.append("--reset-door-weights")
     args = parser.parse_args(cli)
     train_mappo_2v2(args)
 '''

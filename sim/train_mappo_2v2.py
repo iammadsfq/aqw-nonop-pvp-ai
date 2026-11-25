@@ -629,6 +629,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         policy.load_state_dict(sd, strict=True)
         print(f"[✓] Loaded embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
 
+    if args.reset_door_weights:
+        with torch.no_grad():
+            nn.init.normal_(policy.self_encoder[0].weight[:, 17:25], mean=0.0, std=0.35)
+        print("[✓] Re-initialized self_encoder door columns [17:25] (std=0.35) for clean Stage 1->2 transfer")
+
     optimizer = optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
 
     # League snapshot pool for MAPPO self-play
@@ -971,7 +976,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 colosseum_doors=args.colosseum_doors,
                 target_kills=args.target_kills,
             )
+            doors_active = not (args.arena_colosseum and not args.colosseum_doors)
             score = 0.6 * ev["mean_wr"] + 0.4 * ev["min_wr"]
+            if doors_active:
+                score += 0.35 * max(-1.0, min(1.0, ev["door_align"]))
             print(
                 f"  [EVAL U{upd}] MeanWR={ev['mean_wr']*100:.1f}% MinWR={ev['min_wr']*100:.1f}% "
                 f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% KP={ev['wr_KiteAndPoke']*100:.0f}%) | "
@@ -981,7 +989,8 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
-            if score >= best_score:
+            door_ok = (not doors_active) or (ev["door_align"] >= 0.40) or (best_score < 0.0)
+            if door_ok and score >= best_score:
                 best_score = score
                 torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, best_ckpt_path)
                 if args.export_ts:
@@ -1013,6 +1022,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--blue-comp", type=str, default="")
     p.add_argument("--red-comp", type=str, default="")
     p.add_argument("--warmstart", type=str, default="")
+    p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--out-dir", type=str, default="sim/weights/mappo_2v2_stage1")
     p.add_argument("--export-ts", type=str, default="src/ai/weights_2v2.ts")
     p.add_argument("--eval-interval", type=int, default=25)

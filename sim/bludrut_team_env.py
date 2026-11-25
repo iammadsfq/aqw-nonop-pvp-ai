@@ -633,8 +633,8 @@ class BludrutTeamEnv:
                     p.reset("Crosslower", px, py)
                     p.touched_mid = True
             else:
-                # Stage 2: 50% Crosslower 2v2, 50% split 1-2 hops around Mid
-                if self.rng.random() < 0.5:
+                # Stage 2: 25% Crosslower 2v2, 75% split 1-2 hops around Mid so door navigation is dense in rollouts
+                if self.rng.random() < 0.25:
                     for p in self.players:
                         px = self.rng.uniform(150.0, 810.0)
                         py = self.rng.uniform(320.0, 440.0)
@@ -646,7 +646,6 @@ class BludrutTeamEnv:
                     r_cell = self.rng.choice([c for c in s2_cells if c != b_cell])
                     for p in self.players:
                         c = b_cell if p.team == 0 else r_cell
-                        # Small chance one teammate is 1 room behind to train regrouping
                         if p.slot_in_team > 0 and self.rng.random() < 0.35:
                             c = self.rng.choice(s2_cells)
                         p.reset(c, self.rng.uniform(160.0, 800.0), self.rng.uniform(325.0, 430.0))
@@ -1121,10 +1120,15 @@ class BludrutTeamEnv:
             ent.sprint_rem = 0.0
             ent.respawn_timer = max(0.0, ent.respawn_timer - self.DT)
             if ent.respawn_timer <= 1e-4:
-                if self.arena_colosseum:
+                if self.arena_colosseum and not self.colosseum_doors:
                     sx = SPAWN_COORDS["Left"]["x"] if ent.team == 0 else SPAWN_COORDS["Right"]["x"]
                     sy = SPAWN_COORDS["Left"]["y"] if ent.team == 0 else SPAWN_COORDS["Right"]["y"]
                     ent.reset("Crosslower", sx + (ent.slot_in_team - 0.5) * 30.0, sy)
+                    ent.touched_mid = True
+                elif self.arena_colosseum and self.colosseum_doors:
+                    # Stage 2 respawn 1 hop away (Morale0A / Morale1A) so respawners MUST cross doors to rejoin!
+                    rcell = "Morale0A" if ent.team == 0 else "Morale1A"
+                    ent.reset(rcell, 488.0 + (ent.slot_in_team - 0.5) * 40.0, 380.0)
                     ent.touched_mid = True
                 else:
                     sz = "Enter0" if ent.team == 0 else "Enter1"
@@ -1747,15 +1751,15 @@ class BludrutTeamEnv:
                 if me.cell != prev_cell and prev_opp_hops > 0:
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
                     if new_hops < prev_opp_hops:
-                        r_nav += 0.35
+                        r_nav += 1.20
                     elif new_hops > prev_opp_hops and me.hp > 0.50 * me.max_hp:
-                        r_nav -= 0.35
+                        r_nav -= 1.20
                 elif me.cell == prev_cell and me.cell != prev_opp_goal and prev_door_dist > 0.0:
                     cur_door = self._best_door_to_goal(me, prev_opp_goal)
                     if cur_door is not None:
                         ddx, ddy = self._door_rel_vec(me, cur_door)
                         cur_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
                         progress_px = float(np.clip(prev_door_dist - cur_door_dist, -60.0, 60.0))
-                        r_nav += 0.0008 * progress_px
+                        r_nav += 0.006 * progress_px
 
         return r_kill + r_ehp + r_reg + r_idle + r_wall + r_nav
