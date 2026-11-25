@@ -277,7 +277,7 @@ function executeDecision2v2(
   let execY = movement.targetY;
   const doors = getCurrentDoors(bot.player.cell);
 
-  // 350ms Vertical/Center DoorSync Fail-Safe
+  // 350ms Vertical/Center DoorSync Fail-Safe (termasuk corner-stuck di blok isSolid x<=125 / x>=855 y<=315)
   const insideAnyDoor = doors.some(
     (d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax
   );
@@ -291,8 +291,12 @@ function executeDecision2v2(
         return Math.hypot(bot.player.x - cx, bot.player.y - cy) <= 130;
       })
   );
+  const stuckAtTopCorner =
+    movement.type !== "STAND" &&
+    bot.player.y <= 325 &&
+    (bot.player.x <= 130 || bot.player.x >= 850);
 
-  if ((insideAnyDoor || nearTargetDoor) && !isStunned && !isUnstucking) {
+  if ((insideAnyDoor || nearTargetDoor || stuckAtTopCorner) && !isStunned && !isUnstucking) {
     if (doorStuckTimer === 0) {
       doorStuckTimer = now;
       doorTrackX = bot.player.x;
