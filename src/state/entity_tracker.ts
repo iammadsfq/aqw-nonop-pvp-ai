@@ -83,6 +83,7 @@ const STATIC_AURA_CATALOG: Record<string, AuraMeta> = {
 export class EntityTracker {
   private entities = new Map<string, TrackedEntity>();
   private entIdToName = new Map<number, string>();
+  private lastTeamProbeTs = new Map<string, number>();
   private myUsername: string = "";
   private myPvpTeam: number = -1; // -1: Unknown, 0: Blue, 1: Red
   // Server-authoritative conservative SP tracking (anti sprint-desync)
@@ -197,6 +198,7 @@ export class EntityTracker {
   private handleMoveToArea(dataObj: any): void {
     this.entities.clear();
     this.entIdToName.clear();
+    this.lastTeamProbeTs.clear();
     this.serverSp = 100;
     this.lastServerSpTs = Date.now();
     this.lastLocalSprintTs = 0;
@@ -674,6 +676,10 @@ export class EntityTracker {
     }
 
     if (bot.map?.playerNames) {
+      const otherPlayerCount = bot.map.playerNames.filter(
+        (n) => n && n.toLowerCase() !== this.myUsername
+      ).length;
+      const nowTick = Date.now();
       for (const rawName of bot.map.playerNames) {
         const uName = rawName.toLowerCase();
         if (!uName || uName === this.myUsername) continue;
@@ -716,16 +722,25 @@ export class EntityTracker {
           ent.alive = p.state !== 0 && ent.currentHp > 0;
         }
         if (ent.pvpTeam === -1) {
-          const uoTeam =
-            bot.flash?.get<number>(`world.uoTree.${uName}.pvpTeam`) ??
-            (ent.entId > 0 ? bot.flash?.get<number>(`world.avatars.${ent.entId}.objData.pvpTeam`) : undefined);
-          if (typeof uoTeam === "number" && (uoTeam === 0 || uoTeam === 1)) {
-            this.setEntityPvpTeam(ent, uoTeam);
-          } else {
-            // Hanya infer dari safezone/side-specific cell; JANGAN blindly cap 1-myPvpTeam di neutral cell (bisa salah cap ally jadi musuh!)
-            const ec = (ent.cell || "").toLowerCase();
-            if (ec === "enter0") this.setEntityPvpTeam(ent, 0);
-            else if (ec === "enter1") this.setEntityPvpTeam(ent, 1);
+          const lastProbe = this.lastTeamProbeTs.get(uName) ?? 0;
+          if (nowTick - lastProbe >= 2000) {
+            this.lastTeamProbeTs.set(uName, nowTick);
+            const uoTeam =
+              bot.flash?.get<number>(`world.uoTree.${uName}.pvpTeam`) ??
+              (ent.entId > 0 ? bot.flash?.get<number>(`world.avatars.${ent.entId}.objData.pvpTeam`) : undefined);
+            if (typeof uoTeam === "number" && (uoTeam === 0 || uoTeam === 1)) {
+              this.setEntityPvpTeam(ent, uoTeam);
+            } else {
+              const ec = (ent.cell || "").toLowerCase();
+              if (ec === "enter0") {
+                this.setEntityPvpTeam(ent, 0);
+              } else if (ec === "enter1") {
+                this.setEntityPvpTeam(ent, 1);
+              } else if (otherPlayerCount === 1 && this.myPvpTeam !== -1) {
+                // Mode 1v1 (hanya 1 pemain lain di map): pasti tim lawan
+                this.setEntityPvpTeam(ent, 1 - this.myPvpTeam);
+              }
+            }
           }
         }
       }

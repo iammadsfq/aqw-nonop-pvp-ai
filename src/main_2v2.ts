@@ -59,43 +59,55 @@ const lastSkillUseTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
 let lastGcdTs = 0;
 let lastAttackCallTs = 0;
 let lastAttackTarget = "";
+let cachedCurRoom = 1;
+let cachedCurRoomTs = 0;
+let cachedHaste = 0.15;
+let cachedHasteTs = 0;
+let cachedActionsSnapshot: any[] | null = null;
+let cachedActionsTs = 0;
 
-// Baca $tha dan world.actions.active SEKALI per tick (bukan 4x!) untuk mencegah IPC storm
-function getSkillsReadySnapshot(now: number): number[] {
-  let haste = 0.15;
-  try {
-    const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
-    if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
-      haste = Math.min(0.5, Math.max(0.0, rawHaste));
-    }
-  } catch (_) {}
+// Baca $tha dan world.actions.active secara hemat (0 IPC saat GCD atau cache masih segar!)
+function getSkillsReadySnapshot(now: number, enemyInSameRoom: boolean): number[] {
+  if (now - cachedHasteTs >= 1500) {
+    cachedHasteTs = now;
+    try {
+      const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
+      if (typeof rawHaste === "number" && !Number.isNaN(rawHaste)) {
+        cachedHaste = Math.min(0.5, Math.max(0.0, rawHaste));
+      }
+    } catch (_) {}
+  }
 
-  const effGcd = Math.max(750, GCD_MS * (1.0 - haste));
+  const effGcd = Math.max(750, GCD_MS * (1.0 - cachedHaste));
   if (now - lastGcdTs < effGcd) {
     return [0.0, 0.0, 0.0, 0.0];
   }
 
-  let actions: any[] | null = null;
-  try {
-    const raw = bot.flash.get<any[] | null>("world.actions.active");
-    if (Array.isArray(raw)) actions = raw;
-  } catch (_) {}
+  // Refresh array world.actions.active tiap 250ms saat combat, atau 1000ms saat jalan cross-room
+  const actionsTtl = enemyInSameRoom ? 250 : 1000;
+  if (!cachedActionsSnapshot || now - cachedActionsTs >= actionsTtl) {
+    cachedActionsTs = now;
+    try {
+      const raw = bot.flash.get<any[] | null>("world.actions.active");
+      if (Array.isArray(raw)) cachedActionsSnapshot = raw;
+    } catch (_) {}
+  }
 
   const ready: number[] = [0.0, 0.0, 0.0, 0.0];
   for (let skillIndex = 1; skillIndex <= 4; skillIndex++) {
     let baseCd = 2000;
     let flashReady = true;
-    const act = actions ? actions[skillIndex] : null;
+    const act = cachedActionsSnapshot ? cachedActionsSnapshot[skillIndex] : null;
     if (act) {
       const parsedCd = typeof act.cd === "number" ? act.cd : Number(act.cd);
       if (!Number.isNaN(parsedCd) && parsedCd > 0) baseCd = parsedCd;
-      const effCd = baseCd * (1.0 - haste);
+      const effCd = baseCd * (1.0 - cachedHaste);
       const parsedTs = typeof act.ts === "number" ? act.ts : Number(act.ts);
       if (!Number.isNaN(parsedTs) && parsedTs > 0 && now - parsedTs < effCd) {
         flashReady = false;
       }
     }
-    const effCd = baseCd * (1.0 - haste);
+    const effCd = baseCd * (1.0 - cachedHaste);
     const localReady = now - (lastSkillUseTs[skillIndex] ?? 0) >= effCd;
     ready[skillIndex - 1] = flashReady && localReady ? 1.0 : 0.0;
   }
@@ -129,15 +141,19 @@ function triggerMovement(
   if (isStunned) return false;
 
   const now = Date.now();
+  const self = tracker.getSelf();
+  // Guard: jangan kirim %mv% jika Flash belum sinkron (posisi 0,0)
+  if (self.x <= 0 && self.y <= 0) return false;
+
   const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
   const inCombat = tracker.getInCombat();
   const safeSp = tracker.getSafeSelfSp(inCombat);
 
   const intX = Math.round(x);
   const intY = Math.round(y);
-  const distFromSelf = Math.hypot(intX - bot.player.x, intY - bot.player.y);
+  const distFromSelf = Math.hypot(intX - self.x, intY - self.y);
   const targetDist = Math.hypot(intX - lastSentWalkX, intY - lastSentWalkY);
-  const currentCell = bot.player.cell;
+  const currentCell = self.cell || bot.player.cell;
 
   if (
     !forceBypassDoorGuard &&
@@ -145,7 +161,7 @@ function triggerMovement(
     isMoving &&
     currentCell === lastSentWalkCell &&
     lastSentDoorCell === targetDoorCell &&
-    now - lastSentDoorTime < 400
+    now - lastSentDoorTime < 450
   ) {
     return false;
   }
@@ -155,7 +171,7 @@ function triggerMovement(
     isMoving &&
     currentCell === lastSentWalkCell &&
     now - lastSprintTime < 450 &&
-    targetDist < 200
+    targetDist < 220
   ) {
     return false;
   }
@@ -170,14 +186,31 @@ function triggerMovement(
     distFromSelf >= 110;
   const targetSpeed = canReallySprint ? AQW_SPRINT_WALK_SPEED : AQW_DEFAULT_WALK_SPEED;
 
-  const sameDestination = currentCell === lastSentWalkCell && targetDist < 35;
+  const sameDestination = currentCell === lastSentWalkCell && targetDist < 40;
   const sameSpeed = targetSpeed === lastSentWalkSpeed;
 
   if (!forceBypassDoorGuard && sameDestination && sameSpeed) {
     if (isMoving) return false;
-    if (now - lastSentWalkTime < 250) return false;
+    if (now - lastSentWalkTime < 300) return false;
   }
-  if (!forceBypassDoorGuard && now - lastSentWalkTime < 120 && targetDist < 45) return false;
+
+  // Anti-spam %mv%: jika masih berjalan ke arah yang searah (cosSim > 0.85) & masih jauh dari tujuan lama (>60px),
+  // jangan kirim ulang %mv% tiap 100ms hanya karena self.x bergeser! (Hemat ~75% paket socket & Flash walkTo!)
+  if (!forceBypassDoorGuard && sameSpeed && isMoving && currentCell === lastSentWalkCell) {
+    const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
+    if (remOld > 60 && distFromSelf > 20) {
+      const cosSim =
+        ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /
+        (distFromSelf * remOld);
+      if (cosSim > 0.85 && now - lastSentWalkTime < 450) {
+        return false;
+      }
+    }
+    // Hard minimum 220ms antar paket %mv% pada speed yang sama agar tidak banjir socket AQW
+    if (now - lastSentWalkTime < 220) {
+      return false;
+    }
+  }
 
   lastSentWalkCell = currentCell;
   lastSentWalkX = intX;
@@ -191,7 +224,12 @@ function triggerMovement(
     lastSentDoorCell = "";
   }
 
-  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  if (now - cachedCurRoomTs >= 2000) {
+    cachedCurRoomTs = now;
+    const r = bot.flash.get<number>("world.curRoom");
+    if (typeof r === "number" && r > 0) cachedCurRoom = r;
+  }
+  const curRoom = cachedCurRoom;
   try {
     bot.send.packet(`%xt%zm%mv%${curRoom}%${intX}%${intY}%${targetSpeed}%`, "String");
   } catch (_) {}
@@ -476,11 +514,15 @@ export default async function main(): Promise<void> {
       bot.sleep(1000);
     }
 
-    attachCombatTelemetryListeners({
-      onlySelf: true,
-      includeSnapshots: false,
-      getInCombat: () => tracker.getInCombat(),
-    });
+    // Telemetry recorder opt-in (set AQW_TELEMETRY=1 untuk merekam log; default OFF agar 4 bot nol overhead disk I/O)
+    const enableTelemetry = typeof process !== "undefined" && process.env?.AQW_TELEMETRY === "1";
+    if (enableTelemetry) {
+      attachCombatTelemetryListeners({
+        onlySelf: true,
+        includeSnapshots: false,
+        getInCombat: () => tracker.getInCombat(),
+      });
+    }
 
     const serverPvpTeam =
       bot.flash.get<number>("world.myAvatar.objData.pvpTeam") ??
@@ -566,7 +608,8 @@ export default async function main(): Promise<void> {
         isResting = false;
       }
 
-      const skillsReady = getSkillsReadySnapshot(now);
+      const enemyInSameRoom = Boolean(tracker.getSameCellOpponent());
+      const skillsReady = getSkillsReadySnapshot(now, enemyInSameRoom);
 
       if (now - lastClassCheckTs >= 3000) {
         lastClassCheckTs = now;

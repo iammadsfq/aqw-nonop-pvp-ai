@@ -148,15 +148,19 @@ function triggerMovement(
   }
 
   const now = Date.now();
+  const self = tracker.getSelf();
+  // Guard: jangan spam %mv% jika posisi belum sinkron (0,0)
+  if (self.x <= 0 && self.y <= 0) return false;
+
   const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
-  const inCombat = Boolean(bot.player.inCombat);
+  const inCombat = tracker.getInCombat();
   const safeSp = tracker.getSafeSelfSp(inCombat);
 
   const intX = Math.round(x);
   const intY = Math.round(y);
-  const distFromSelf = Math.hypot(intX - bot.player.x, intY - bot.player.y);
+  const distFromSelf = Math.hypot(intX - self.x, intY - self.y);
   const targetDist = Math.hypot(intX - lastSentWalkX, intY - lastSentWalkY);
-  const currentCell = bot.player.cell;
+  const currentCell = self.cell || bot.player.cell;
 
   // 0. Door Approach Commit Guard (400ms):
   // Jika sudah sedang berjalan menuju pintu yang sama dalam 400ms terakhir, jangan spam
@@ -203,11 +207,23 @@ function triggerMovement(
 
   if (!forceBypassDoorGuard && sameDestination && sameSpeed) {
     if (isMoving) return false;
-    if (now - lastSentWalkTime < 250) return false;
+    if (now - lastSentWalkTime < 300) return false;
   }
 
-  if (!forceBypassDoorGuard && now - lastSentWalkTime < 120 && targetDist < 45) {
-    return false;
+  // Anti-spam %mv% (hemat ~75% paket socket & Flash walkTo saat berjalan searah)
+  if (!forceBypassDoorGuard && sameSpeed && isMoving && currentCell === lastSentWalkCell) {
+    const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
+    if (remOld > 60 && distFromSelf > 20) {
+      const cosSim =
+        ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /
+        (distFromSelf * remOld);
+      if (cosSim > 0.85 && now - lastSentWalkTime < 450) {
+        return false;
+      }
+    }
+    if (now - lastSentWalkTime < 220) {
+      return false;
+    }
   }
 
   lastSentWalkCell = currentCell;
@@ -535,7 +551,15 @@ export default async function main(): Promise<void> {
     }
     bot.log(`4`)
 
-    attachCombatTelemetryListeners();
+    // Telemetry recorder opt-in (set AQW_TELEMETRY=1 saat debugging; default OFF agar nol overhead disk/IPC)
+    const enableTelemetry = typeof process !== "undefined" && process.env?.AQW_TELEMETRY === "1";
+    if (enableTelemetry) {
+      attachCombatTelemetryListeners({
+        onlySelf: true,
+        includeSnapshots: false,
+        getInCombat: () => tracker.getInCombat(),
+      });
+    }
 
     // 5. Verifikasi Tim Server
     const serverPvpTeam =
