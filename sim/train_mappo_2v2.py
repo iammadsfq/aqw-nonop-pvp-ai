@@ -515,6 +515,8 @@ def evaluate_policy_2v2(
     total_rk = 0
     total_heal_events = 0
     total_cc_events = 0
+    door_aligns: List[float] = []
+    wall_stucks = 0
     per_arch_wr: Dict[str, float] = {}
 
     for ai, arch in enumerate(archetypes):
@@ -532,6 +534,8 @@ def evaluate_policy_2v2(
             h_blue = torch.zeros(1, 2, policy.hidden_dim, device=device)
             done = False
             while not done:
+                prev_cells = [env.players[0].cell, env.players[1].cell]
+                prev_xy = [(env.players[0].x, env.players[0].y), (env.players[1].x, env.players[1].y)]
                 b_obs = torch.tensor(np.stack(obs_list[:2]), dtype=torch.float32, device=device).unsqueeze(1)
                 masks = [env.compute_masks(env.players[s]) for s in range(2)]
                 c_m = torch.tensor(np.stack([m[0] for m in masks]), dtype=torch.bool, device=device)
@@ -550,6 +554,15 @@ def evaluate_policy_2v2(
                     dx = DIR_DX[da] * scale if ma > 0 else 0.0
                     dy = DIR_DY[da] * scale if ma > 0 else 0.0
                     actions.append(TeamActionSpec(ca, ta, ma, dx, dy))
+                    me = env.players[s]
+                    opp = env._nearest_alive_enemy(me)
+                    if me.is_alive and not me.is_stunned and opp and me.cell != opp.cell and ma > 0:
+                        door = env._best_door_to_goal(me, opp.cell)
+                        if door is not None:
+                            ddx, ddy = env._door_rel_vec(me, door)
+                            dn = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+                            if dn > 1e-3:
+                                door_aligns.append((DIR_DX[da] * ddx * FLOOR_WIDTH + DIR_DY[da] * ddy * FLOOR_HEIGHT) / dn)
                 for s in range(2, 4):
                     actions.append(select_sparring_team_action(env, env.players[s], arch))
                 obs_list, _, _, done, info = env.step(actions)
@@ -557,6 +570,12 @@ def evaluate_policy_2v2(
                     if env.players[s].step_ally_heal_done > 0.0 or env.players[s].step_ally_shield_done > 0.0:
                         total_heal_events += 1
                     total_cc_events += env.players[s].step_cc_applied
+                    if (
+                        env.players[s].cell == prev_cells[s]
+                        and env.players[s].attempted_move
+                        and math.hypot(env.players[s].x - prev_xy[s][0], env.players[s].y - prev_xy[s][1]) < 2.0
+                    ):
+                        wall_stucks += 1
             total += 1
             total_bk += info["blue_kills"]
             total_rk += info["red_kills"]
@@ -573,6 +592,8 @@ def evaluate_policy_2v2(
         "red_kills": total_rk / max(1, total),
         "ally_support_per_ep": total_heal_events / max(1, total),
         "cc_per_ep": total_cc_events / max(1, total),
+        "door_align": (sum(door_aligns) / len(door_aligns)) if door_aligns else 1.0,
+        "wall_stuck_per_ep": wall_stucks / max(1, total),
         **{f"wr_{k}": v for k, v in per_arch_wr.items()},
     }
 
@@ -955,7 +976,8 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 f"  [EVAL U{upd}] MeanWR={ev['mean_wr']*100:.1f}% MinWR={ev['min_wr']*100:.1f}% "
                 f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% KP={ev['wr_KiteAndPoke']*100:.0f}%) | "
                 f"K/D={ev['blue_kills']:.1f}/{ev['red_kills']:.1f} | "
-                f"AllySupport={ev['ally_support_per_ep']:.1f}/ep CC={ev['cc_per_ep']:.1f}/ep",
+                f"DoorAlign={ev['door_align']:+.2f} WallStuck={ev['wall_stuck_per_ep']:.1f}/ep | "
+                f"AllySup={ev['ally_support_per_ep']:.1f}/ep CC={ev['cc_per_ep']:.1f}/ep",
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)

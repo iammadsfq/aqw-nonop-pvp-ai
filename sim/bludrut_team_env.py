@@ -988,10 +988,21 @@ class BludrutTeamEnv:
         if is_regen_tick:
             self.regen_timer = 0.0
 
-        prev_state = [
-            {"hp": p.hp, "cell": p.cell, "x": p.x, "y": p.y, "alive": p.is_alive}
-            for p in self.players
-        ]
+        prev_state = []
+        for p in self.players:
+            ne = self._nearest_alive_enemy(p)
+            p_goal = ne.cell if ne is not None else "Crosslower"
+            p_hops = CELL_GRAPH_DIST.get((p.cell, p_goal), 9)
+            p_door = self._best_door_to_goal(p, p_goal) if p.cell != p_goal else None
+            if p_door is not None:
+                ddx, ddy = self._door_rel_vec(p, p_door)
+                p_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+            else:
+                p_door_dist = 0.0
+            prev_state.append({
+                "hp": p.hp, "cell": p.cell, "x": p.x, "y": p.y, "alive": p.is_alive,
+                "opp_goal": p_goal, "opp_hops": p_hops, "door_dist": p_door_dist,
+            })
 
         # 1. Tick Status, Respawns, Shields, HoTs & DoTs
         for p in self.players:
@@ -1052,6 +1063,9 @@ class BludrutTeamEnv:
             r = self._compute_agent_reward(
                 me=p,
                 prev_cell=prev_state[i]["cell"],
+                prev_opp_goal=prev_state[i]["opp_goal"],
+                prev_opp_hops=prev_state[i]["opp_hops"],
+                prev_door_dist=prev_state[i]["door_dist"],
                 me_disp=disp,
                 died_this_step=(prev_state[i]["alive"] and not p.is_alive),
                 got_kill=(p.ent_id in killer_ids),
@@ -1663,6 +1677,9 @@ class BludrutTeamEnv:
         self,
         me: TeamEntity,
         prev_cell: str,
+        prev_opp_goal: str,
+        prev_opp_hops: int,
+        prev_door_dist: float,
         me_disp: float,
         died_this_step: bool,
         got_kill: bool,
@@ -1718,4 +1735,27 @@ class BludrutTeamEnv:
         if me.attempted_move and me.cell == prev_cell and me_disp < 2.0 and not me.is_stunned and not me.is_resting:
             r_wall = -0.025
 
-        return r_kill + r_ehp + r_reg + r_idle + r_wall
+        # Potential-Based Cross-Room Door Progress Shaping (zero effect when same-room with enemy!)
+        r_nav = 0.0
+        doors_active = not (self.arena_colosseum and not self.colosseum_doors)
+        if doors_active and nearest_e is not None and not me.is_stunned and not me.is_resting:
+            is_ooc_heal = (not me.in_combat) and (me.hp < 0.80 * me.max_hp)
+            holding_mid = (me.cell == "Crosslower") and all(
+                e.cell in ("Enter0", "Enter1") for e in self.players if e.team != me.team and e.is_alive
+            )
+            if (not is_ooc_heal) and (not holding_mid):
+                if me.cell != prev_cell and prev_opp_hops > 0:
+                    new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
+                    if new_hops < prev_opp_hops:
+                        r_nav += 0.35
+                    elif new_hops > prev_opp_hops and me.hp > 0.50 * me.max_hp:
+                        r_nav -= 0.35
+                elif me.cell == prev_cell and me.cell != prev_opp_goal and prev_door_dist > 0.0:
+                    cur_door = self._best_door_to_goal(me, prev_opp_goal)
+                    if cur_door is not None:
+                        ddx, ddy = self._door_rel_vec(me, cur_door)
+                        cur_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+                        progress_px = float(np.clip(prev_door_dist - cur_door_dist, -60.0, 60.0))
+                        r_nav += 0.0008 * progress_px
+
+        return r_kill + r_ehp + r_reg + r_idle + r_wall + r_nav
