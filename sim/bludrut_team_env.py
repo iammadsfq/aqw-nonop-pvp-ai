@@ -650,13 +650,13 @@ class BludrutTeamEnv:
 
         if self.arena_colosseum:
             if not self.colosseum_doors:
-                # Stage 1: Pure Colosseum duel in Crosslower (supports both 1v1 & 2v2!)
+                # Stage 1: Pure Colosseum duel in Crosslower (compact mid-floor spawn so engagement is immediate!)
                 for p in self.players:
                     if p.team == 0:
-                        px = self.rng.uniform(110.0, 440.0)
+                        px = self.rng.uniform(220.0, 440.0)
                     else:
-                        px = self.rng.uniform(520.0, 850.0)
-                    py = self.rng.uniform(310.0, 465.0)
+                        px = self.rng.uniform(520.0, 740.0)
+                    py = self.rng.uniform(320.0, 445.0)
                     p.reset("Crosslower", px, py)
                     p.touched_mid = True
             else:
@@ -1890,11 +1890,11 @@ class BludrutTeamEnv:
         if not me.is_alive:
             return r_kill
 
-        # EHP + Support Trade (damage dealt, ally heal/shield credit, damage taken)
+        # EHP + Support Trade (calibrated 4.0x scale for crisp 30-30/0-60 combat credit: dmg, heal, HoT, shield)
         norm_hp = max(1.0, me.max_hp)
         r_ehp = (
-            (me.step_dmg_dealt - me.step_dmg_taken) / norm_hp * 2.0
-            + (me.step_ally_heal_done + 0.6 * me.step_ally_shield_done + 0.5 * me.step_self_heal_done) / norm_hp * 2.0
+            (me.step_dmg_dealt - me.step_dmg_taken) / norm_hp * 4.0
+            + (me.step_ally_heal_done + 0.7 * me.step_ally_shield_done + 0.8 * me.step_self_heal_done) / norm_hp * 4.0
         )
 
         # Zone & Non-OP Round Regulations

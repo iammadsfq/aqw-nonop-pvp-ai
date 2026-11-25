@@ -344,21 +344,23 @@ class TeamEntityPointerActorCritic(nn.Module):
             dist_act = dist_dist.sample()
 
         t_active = ((c_act > 0) & (active_t_mask.sum(dim=-1) > 1)).float()
+        c_active = (c_mask.sum(dim=-1) > 1).float()
         is_moving = (m_act > 0).float()
 
         log_prob = (
-            c_dist.log_prob(c_act)
+            c_dist.log_prob(c_act) * c_active
             + t_dist.log_prob(t_act) * t_active
             + m_dist.log_prob(m_act)
             + dir_dist.log_prob(dir_act) * is_moving
             + dist_dist.log_prob(dist_act) * is_moving
         )
+        # Per-head normalized entropy: prevents 16-dir / 5-dist movement noise from drowning combat_head & move_head!
         entropy = (
-            c_dist.entropy()
-            + t_dist.entropy() * t_active
-            + m_dist.entropy()
-            + dir_dist.entropy() * is_moving
-            + dist_dist.entropy() * is_moving
+            (c_dist.entropy() / math.log(5.0)) * c_active
+            + 0.50 * (t_dist.entropy() / math.log(float(t_logits.shape[-1]))) * t_active
+            + (m_dist.entropy() / math.log(3.0))
+            + 0.35 * (dir_dist.entropy() / math.log(float(NUM_MOVE_DIRS))) * is_moving
+            + 0.35 * (dist_dist.entropy() / math.log(float(NUM_MOVE_DISTS))) * is_moving
         )
         value = self.critic(critic_obs).squeeze(-1)
         return c_act, t_act, m_act, dir_act, dist_act, log_prob, entropy, value, h_out
@@ -844,7 +846,17 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             nn.init.normal_(policy.self_encoder[0].weight[:, 34:37], mean=0.0, std=0.35)
         print("[✓] Re-initialized self_encoder door columns [17:25, 34:37] (std=0.35) for clean Stage 1->2/3 transfer")
 
-    optimizer = optim.Adam(policy.parameters(), lr=args.lr, eps=1e-5)
+    # Separate 3x LR for sparse per-class combat_head (each class head only fires on ~5% of ticks due to GCD x 5 classes)
+    combat_params = list(policy.combat_head.parameters())
+    combat_ids = {id(p) for p in combat_params}
+    base_params = [p for p in policy.parameters() if id(p) not in combat_ids]
+    optimizer = optim.Adam(
+        [
+            {"params": base_params, "lr": args.lr, "lr_mult": 1.0},
+            {"params": combat_params, "lr": args.lr * 3.0, "lr_mult": 3.0},
+        ],
+        eps=1e-5,
+    )
     val_norm = ValueNormalizer()
 
     # League snapshot pool for MAPPO self-play (maxlen=20, stochastic temp=0.7)
@@ -936,11 +948,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
 
     for upd in range(1, args.num_updates + 1):
         frac = (upd - 1) / max(1, args.num_updates - 1)
-        # Linear LR & Entropy annealing for crisp late-stage 2v2 coordination
+        # Linear LR & sharp Entropy annealing (0.010 -> 0.0015) so movement & skill heads converge cleanly
         cur_lr = args.lr * (1.0 - 0.65 * frac)
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
-        cur_ent_coef = args.ent_coef * (1.0 - 0.60 * frac)
+            pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
+        cur_ent_coef = args.ent_coef * (1.0 - 0.85 * frac)
         cur_sp_prob = args.selfplay_prob if upd >= args.selfplay_warmup else 0.0
 
         # Refresh self-play snapshot periodically
@@ -1260,17 +1272,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--chunk-len", type=int, default=16)
     p.add_argument("--num-updates", type=int, default=600)
     p.add_argument("--ppo-epochs", type=int, default=4)
-    p.add_argument("--num-minibatches", type=int, default=4)
+    p.add_argument("--num-minibatches", type=int, default=8)
     p.add_argument("--embed-dim", type=int, default=96)
     p.add_argument("--hidden-dim", type=int, default=192)
     p.add_argument("--prob-1v1", type=float, default=0.30)
-    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr", type=float, default=4e-4)
     p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--vf-coef", type=float, default=0.5)
-    p.add_argument("--ent-coef", type=float, default=0.015)
-    p.add_argument("--target-kl", type=float, default=0.025)
+    p.add_argument("--ent-coef", type=float, default=0.010)
+    p.add_argument("--target-kl", type=float, default=0.030)
     p.add_argument("--selfplay-prob", type=float, default=0.35)
     p.add_argument("--selfplay-warmup", type=int, default=100)
     p.add_argument("--target-kills", type=int, default=3)
