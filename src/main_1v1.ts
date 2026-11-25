@@ -339,7 +339,7 @@ function executeDecision(
   let execY = movement.targetY;
   const doors = getCurrentDoors(bot.player.cell);
 
-  // 2. Quick 350ms Vertical/Inward DoorSync Fail-Safe (Fix AQW Client-Server Door Desync)
+  // 2. Quick Vertical/Inward DoorSync Fail-Safe (Fix AQW Client-Server Door Desync & Top-Corner isSolid)
   const insideAnyDoor = doors.some(
     (d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax
   );
@@ -353,7 +353,11 @@ function executeDecision(
         return Math.hypot(bot.player.x - clampedX, bot.player.y - clampedY) <= 130;
       })
   );
-  const nearDoorBorder = insideAnyDoor || nearTargetDoor;
+  const stuckAtTopCorner =
+    movement.type !== "STAND" &&
+    bot.player.y <= 325 &&
+    (bot.player.x <= 135 || bot.player.x >= 845);
+  const nearDoorBorder = insideAnyDoor || nearTargetDoor || stuckAtTopCorner;
 
   if (nearDoorBorder && !isStunned && !isUnstucking) {
     if (doorStuckTimer === 0) {
@@ -372,9 +376,10 @@ function executeDecision(
         if (now - doorStuckTimer >= stuckThresholdMs) {
           isUnstucking = true;
           unstuckSent = false;
-          unstuckUntil = now + 350; // Mundur cepat 350ms tegak lurus keluar dari AABB pintu
+          const unstuckDurMs = stuckAtTopCorner ? 550 : 350;
+          unstuckUntil = now + unstuckDurMs;
 
-          // Cari pintu terdekat/target agar mundur tepat di depan PUSAT pintu (bukan mojok di pinggir x=120 / x=865)
+          // Cari pintu terdekat/target agar mundur tepat di depan bukaan dalam pintu (bukan mojok di collider x<=127 / x>=857)
           const stuckDoor =
             doors.find((d) => d.targetCell === movement.targetCell) ??
             doors.find(
@@ -386,7 +391,10 @@ function executeDecision(
               : Math.round(0.5 * (stuckDoor.xMin + stuckDoor.xMax))
             : Math.round(Math.min(820, Math.max(140, bot.player.x + (bot.player.x > 488 ? -30 : 30))));
 
-          if (bot.player.y <= 315) {
+          if (stuckAtTopCorner) {
+            unstuckTargetX = bot.player.x >= 845 ? 780 : 200;
+            unstuckTargetY = 365;
+          } else if (bot.player.y <= 315) {
             unstuckTargetX = doorCenterX;
             unstuckTargetY = 355;
           } else if (bot.player.y >= 445) {
@@ -401,7 +409,7 @@ function executeDecision(
           lastSentWalkX = -1;
           lastSentWalkY = -1;
           bot.log(
-            `[DoorSync] Desync pintu terdeteksi di (${Math.round(bot.player.x)}, ${Math.round(bot.player.y)}). Mundur 350ms ke (${unstuckTargetX}, ${unstuckTargetY})...`
+            `[DoorSync] Desync pintu terdeteksi di (${Math.round(bot.player.x)}, ${Math.round(bot.player.y)}). Mundur ${unstuckDurMs}ms ke (${unstuckTargetX}, ${unstuckTargetY})...`
           );
         }
       }
@@ -614,16 +622,7 @@ export default async function main(): Promise<void> {
         continue;
       }
 
-      // A. Tick Sensor State Tracker
-      tracker.tick(dt);
-
-      if (bot.player.inCombat) {
-        oocTimer = 0.0;
-      } else {
-        oocTimer = Math.min(12.0, oocTimer + dt);
-      }
-
-      // B. Listener Transisi Ruangan
+      // A. Listener Transisi Ruangan (cek sebelum tick agar tidak pakai koordinat stale / 0,0)
       const curCell = bot.player.cell;
       if (curCell.toLowerCase() !== currentCellTracker.toLowerCase()) {
         bot.log(`[ScreenTransition] Memasuki room: ${curCell}`);
@@ -640,7 +639,13 @@ export default async function main(): Promise<void> {
         doorStuckTimer = 0;
         isUnstucking = false;
         bot.sleep(150);
+        continue;
       }
+
+      // B. Tick Sensor State Tracker
+      tracker.tick(dt);
+      const inCombatNow = tracker.getInCombat();
+      oocTimer = inCombatNow ? 0.0 : tracker.getTimeSinceCombatSec();
 
       // C. Evaluasi Eliminasi Lawan & Transisi Mode 2
       const enemies = tracker.getEnemies();
@@ -718,7 +723,7 @@ export default async function main(): Promise<void> {
         tracker,
         session,
         skillsReady,
-        bot.player.inCombat,
+        inCombatNow,
         oocTimer,
         { deterministic: true }
       );

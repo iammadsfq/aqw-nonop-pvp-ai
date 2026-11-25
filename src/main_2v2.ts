@@ -372,7 +372,7 @@ function executeDecision2v2(
   const stuckAtTopCorner =
     movement.type !== "STAND" &&
     bot.player.y <= 325 &&
-    (bot.player.x <= 130 || bot.player.x >= 850);
+    (bot.player.x <= 135 || bot.player.x >= 845);
 
   if ((insideAnyDoor || nearTargetDoor || stuckAtTopCorner) && !isStunned && !isUnstucking) {
     if (doorStuckTimer === 0) {
@@ -388,7 +388,8 @@ function executeDecision2v2(
       } else if (now - doorStuckTimer >= (now < desyncSuspectUntil ? 650 : 950)) {
         isUnstucking = true;
         unstuckSent = false;
-        unstuckUntil = now + 350;
+        const unstuckDurMs = stuckAtTopCorner ? 550 : 350;
+        unstuckUntil = now + unstuckDurMs;
         const stuckDoor =
           doors.find((d) => d.targetCell === movement.targetCell) ??
           doors.find((d) => bot.player.x >= d.xMin && bot.player.x <= d.xMax && bot.player.y >= d.yMin && bot.player.y <= d.yMax);
@@ -397,12 +398,17 @@ function executeDecision2v2(
             ? Math.round(Math.min(760, Math.max(200, bot.player.x)))
             : Math.round(0.5 * (stuckDoor.xMin + stuckDoor.xMax))
           : Math.round(Math.min(820, Math.max(140, bot.player.x + (bot.player.x > 488 ? -30 : 30))));
-        unstuckTargetX = doorCenterX;
-        unstuckTargetY = bot.player.y <= 315 ? 355 : bot.player.y >= 445 ? 415 : 380;
+        if (stuckAtTopCorner) {
+          unstuckTargetX = bot.player.x >= 845 ? 780 : 200;
+          unstuckTargetY = 365;
+        } else {
+          unstuckTargetX = doorCenterX;
+          unstuckTargetY = bot.player.y <= 315 ? 355 : bot.player.y >= 445 ? 415 : 380;
+        }
         lastSentDoorCell = "";
         lastSentWalkX = -1;
         lastSentWalkY = -1;
-        bot.log(`[DoorSync] Mundur 350ms ke (${unstuckTargetX}, ${unstuckTargetY})`);
+        bot.log(`[DoorSync] Mundur ${unstuckDurMs}ms ke (${unstuckTargetX}, ${unstuckTargetY})`);
       }
     }
   } else if (!isUnstucking) {

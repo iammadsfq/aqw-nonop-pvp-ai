@@ -115,8 +115,8 @@ export interface SolidRect {
   yMax: number;
 }
 
-export const AVATAR_SOLID_PAD_X = 18.0;
-export const AVATAR_SOLID_PAD_Y = 4.0;
+export const AVATAR_SOLID_PAD_X = 26.0;
+export const AVATAR_SOLID_PAD_Y = 8.0;
 
 const STD_TOP_SOLIDS: readonly SolidRect[] = Object.freeze([
   { xMin: -102.2, xMax: 101.3, yMin: 244.9, yMax: 308.0 },

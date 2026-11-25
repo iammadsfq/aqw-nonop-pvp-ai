@@ -86,10 +86,10 @@ class SolidBox:
     y_max: float
 
 
-# Padding hitbox avatar AQW Flash (~18px horizontal, ~4px vertikal) terverifikasi dari telemetri live:
-# Left wall 14.3+18 -> ~35, Right wall 949.1-18 -> ~930, Top-Left 101.3+18 -> ~120, Top-Right 883.1-18 -> ~865
-AVATAR_SOLID_PAD_X = 18.0
-AVATAR_SOLID_PAD_Y = 4.0
+# Padding hitbox avatar AQW Flash (~26px horizontal, ~8px vertikal) terverifikasi dari telemetri live 1v1:
+# Top-Right 883.1-26 -> 857.1 (karakter berhenti aktual di x=858.7), Top-Left 101.3+26 -> 127.3
+AVATAR_SOLID_PAD_X = 26.0
+AVATAR_SOLID_PAD_Y = 8.0
 
 _STD_TOP_SOLIDS: Tuple[SolidBox, ...] = (
     SolidBox(-102.2, 101.3, 244.9, 308.0),   # Sudut kiri-atas (di samping luar pintu kiri)
