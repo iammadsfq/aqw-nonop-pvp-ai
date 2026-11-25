@@ -20,7 +20,8 @@ import {
 import type { AtomicCombatAction, AtomicMovementType, CombatDecision } from "../state/types";
 
 const NUM_MOVE_DIRS = 16;
-const MOVE_DIST_PX = [90.0, 180.0, 320.0, 480.0];
+const MOVE_DIST_PX_V2 = [90.0, 180.0, 320.0, 480.0];
+const MOVE_DIST_PX_V3 = [40.0, 100.0, 200.0, 340.0, 480.0];
 const DIR_DX = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.cos((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
 const DIR_DY = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.sin((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
 
@@ -238,56 +239,130 @@ export function inferTeam2v2Decision(
   skillsReady: number[] = [1, 1, 1, 1],
   inCombat = false,
   outOfCombatTimer = 0.0,
-  temperature = 0.0
+  temperature = 0.0,
+  skillsCdFracs: number[] = [0, 0, 0, 0]
 ): CombatDecision {
   const w = loadTeamWeights().tensors;
   const get = (k: string) => w[k]!;
+  const hasEnemyAttn = Boolean(w["enemy_attn_q.weight"]);
 
   const self = tracker.getSelf();
   const { obs, slots } = buildTeamEntityObservation2v2(
-    tracker, selfClassName, skillsReady, inCombat, outOfCombatTimer
+    tracker, selfClassName, skillsReady, inCombat, outOfCombatTimer, skillsCdFracs
   );
 
-  // 1. Self Encoder (33 -> 64)
-  let selfFeat = linearFlat(obs.subarray(0, TEAM_SELF_OBS_DIM), get("self_encoder.0.weight").data, get("self_encoder.0.weight").shape, get("self_encoder.0.bias").data);
+  // Determine runtime obs dims from loaded weight matrix so v2 weights keep working until v3 is exported
+  const wSelfIn = get("self_encoder.0.weight").shape[1]!;
+  const wEntIn = get("entity_encoder.0.weight").shape[1]!;
+  const isV3Weights = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
+
+  // Backward-compatible adapter if old v2 weights (33/22) are temporarily loaded before v3 training finishes
+  const selfObsSlice = isV3Weights
+    ? obs.subarray(0, TEAM_SELF_OBS_DIM)
+    : (() => {
+        const legacy = new Float32Array(33);
+        for (let i = 0; i < 26; i++) legacy[i] = obs[i]!;
+        legacy[26] = 0.0;
+        for (let c = 0; c < 6; c++) legacy[27 + c] = obs[37 + c]!;
+        return legacy;
+      })();
+
+  // 1. Self Encoder (43 -> E)
+  let selfFeat = linearFlat(selfObsSlice, get("self_encoder.0.weight").data, get("self_encoder.0.weight").shape, get("self_encoder.0.bias").data);
   selfFeat = layerNormFlat(selfFeat, get("self_encoder.1.weight").data, get("self_encoder.1.bias").data);
   selfFeat = tanhVec(selfFeat);
 
-  // 2. Shared Entity Encoder + Separate Masked Ally Pool & Enemy Pool
+  // 2. Shared Entity Encoder + Masked Ally Pool + Query-Attention Enemy Pool (v3)
   const nEnt = Math.floor((obs.length - TEAM_SELF_OBS_DIM) / TEAM_ENT_OBS_DIM);
   const entEmbs: Float32Array<any>[] = [];
   const allyPool = new Float32Array(TEAM_EMBED_DIM);
   const enemyPool = new Float32Array(TEAM_EMBED_DIM);
   let allySum = 0.0;
   let enemySum = 0.0;
+  const enemyMaskW: number[] = [];
 
   for (let e = 0; e < nEnt; e++) {
     const off = TEAM_SELF_OBS_DIM + e * TEAM_ENT_OBS_DIM;
     const isValid = Math.min(1.0, Math.max(0.0, obs[off]!));
     const isAlly = Math.min(1.0, Math.max(0.0, obs[off + 2]!));
-    let emb = linearFlat(obs.subarray(off, off + TEAM_ENT_OBS_DIM), get("entity_encoder.0.weight").data, get("entity_encoder.0.weight").shape, get("entity_encoder.0.bias").data);
+    const entSlice = isV3Weights
+      ? obs.subarray(off, off + TEAM_ENT_OBS_DIM)
+      : (() => {
+          const legacy = new Float32Array(22);
+          for (let i = 0; i < 20; i++) legacy[i] = obs[off + i]!;
+          legacy[20] = 0.0;
+          legacy[21] = obs[off + 20]!;
+          return legacy;
+        })();
+    let emb = linearFlat(entSlice, get("entity_encoder.0.weight").data, get("entity_encoder.0.weight").shape, get("entity_encoder.0.bias").data);
     emb = layerNormFlat(emb, get("entity_encoder.1.weight").data, get("entity_encoder.1.bias").data);
     emb = tanhVec(emb);
     entEmbs.push(emb);
     const aw = isValid * isAlly;
     const ew = isValid * (1.0 - isAlly);
+    enemyMaskW.push(ew);
     if (aw > 0) {
       for (let j = 0; j < TEAM_EMBED_DIM; j++) allyPool[j] = allyPool[j]! + emb[j]! * aw;
       allySum += aw;
     }
-    if (ew > 0) {
+    if (!hasEnemyAttn && ew > 0) {
       for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * ew;
       enemySum += ew;
     }
   }
   const aDen = Math.max(1.0, allySum);
-  const eDen = Math.max(1.0, enemySum);
   for (let j = 0; j < TEAM_EMBED_DIM; j++) {
     allyPool[j] = allyPool[j]! / aDen;
-    enemyPool[j] = enemyPool[j]! / eDen;
   }
 
-  // 3. Fusion (192 -> 128) + GRU(128, 128) + Residual Skip (256)
+  if (hasEnemyAttn) {
+    // Query Attention Pooling over valid enemy slots (matches Python 1:1)
+    const eq = linearFlat(selfFeat, get("enemy_attn_q.weight").data, get("enemy_attn_q.weight").shape, get("enemy_attn_q.bias").data);
+    const invSqrtE = 1.0 / Math.sqrt(TEAM_EMBED_DIM);
+    const scores = new Float32Array(nEnt);
+    let maxScore = -Infinity;
+    let validEnemies = 0;
+    for (let e = 0; e < nEnt; e++) {
+      if ((enemyMaskW[e] ?? 0) > 0.5) {
+        const ek = linearFlat(entEmbs[e]!, get("enemy_attn_k.weight").data, get("enemy_attn_k.weight").shape, get("enemy_attn_k.bias").data);
+        let dot = 0.0;
+        for (let j = 0; j < TEAM_EMBED_DIM; j++) dot += eq[j]! * ek[j]!;
+        const sc = dot * invSqrtE;
+        scores[e] = sc;
+        if (sc > maxScore) maxScore = sc;
+        validEnemies++;
+      } else {
+        scores[e] = -1e9;
+      }
+    }
+    if (validEnemies > 0) {
+      let expSum = 0.0;
+      const exps = new Float32Array(nEnt);
+      for (let e = 0; e < nEnt; e++) {
+        if ((enemyMaskW[e] ?? 0) > 0.5) {
+          const ex = Math.exp(scores[e]! - maxScore);
+          exps[e] = ex;
+          expSum += ex;
+        }
+      }
+      if (expSum > 0) {
+        for (let e = 0; e < nEnt; e++) {
+          const wAttn = exps[e]! / expSum;
+          if (wAttn > 0) {
+            const emb = entEmbs[e]!;
+            for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * wAttn;
+          }
+        }
+      }
+    }
+  } else {
+    const eDen = Math.max(1.0, enemySum);
+    for (let j = 0; j < TEAM_EMBED_DIM; j++) {
+      enemyPool[j] = enemyPool[j]! / eDen;
+    }
+  }
+
+  // 3. Fusion (3E -> H) + GRU(H, H) + Residual Skip (2H)
   const fusionIn = new Float32Array(TEAM_EMBED_DIM * 3);
   fusionIn.set(selfFeat, 0);
   fusionIn.set(allyPool, TEAM_EMBED_DIM);
@@ -311,14 +386,21 @@ export function inferTeam2v2Decision(
   headIn.set(fused, 0);
   headIn.set(hiddenState, TEAM_HIDDEN_DIM);
 
-  // 4. Legal Combat & Target Masks
+  // 4. Legal Combat & Target Masks (v3 uses Per-Class combat_head [6*5, 2H] -> zero S2-collapse!)
   const cid = resolveClassId(selfClassName || self.className);
   const rules = CLASS_SKILL_RULES[cid] ?? CLASS_SKILL_RULES[0]!;
   const targets: (TrackedEntity | null)[] = [self, ...slots]; // [Self, Ally0, Enemy0, Enemy1]
   const selfMp = self.mp_norm * 100.0;
   const cmc = self.stats.manaCostMult ?? 1.0;
 
-  const cLogits = linearFlat(headIn, get("combat_head.weight").data, get("combat_head.weight").shape, get("combat_head.bias").data);
+  const rawCLogits = linearFlat(headIn, get("combat_head.weight").data, get("combat_head.weight").shape, get("combat_head.bias").data);
+  const cLogits = new Float32Array(5);
+  if (rawCLogits.length >= 30) {
+    const baseOff = cid * 5;
+    for (let k = 0; k < 5; k++) cLogits[k] = rawCLogits[baseOff + k]!;
+  } else {
+    for (let k = 0; k < 5; k++) cLogits[k] = rawCLogits[k]!;
+  }
   const tMasks: boolean[][] = Array.from({ length: 5 }, () => new Array(targets.length).fill(false));
   tMasks[0]![0] = true;
 
@@ -425,7 +507,8 @@ export function inferTeam2v2Decision(
     const distLogits = linearFlat(headIn, get("dist_head.weight").data, get("dist_head.weight").shape, get("dist_head.bias").data);
     const dirIdx = argmaxOrSample(dirLogits, temperature);
     const distIdx = argmaxOrSample(distLogits, temperature);
-    let dispPx = MOVE_DIST_PX[distIdx] ?? 120.0;
+    const distTable = distLogits.length >= 5 ? MOVE_DIST_PX_V3 : MOVE_DIST_PX_V2;
+    let dispPx = distTable[distIdx] ?? 120.0;
     if (chosenMove === "SPRINT") dispPx = Math.max(120.0, dispPx);
     targetX = Math.round(Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, self.x + DIR_DX[dirIdx]! * dispPx)));
     targetY = Math.round(Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, self.y + DIR_DY[dirIdx]! * dispPx)));

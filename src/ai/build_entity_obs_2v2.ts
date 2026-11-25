@@ -1,5 +1,5 @@
 // src/ai/build_entity_obs_2v2.ts
-// 1:1 parity with sim/bludrut_team_env.py (SELF_OBS_DIM=33, ENT_OBS_DIM=22, 3 slots = 99 dims for 2v2).
+// 1:1 parity with sim/bludrut_team_env.py v3 (SELF_OBS_DIM=43, ENT_OBS_DIM=32, 3 slots = 139 dims for Unified 1v1+2v2).
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
 import {
   SCREEN_INDICES,
@@ -12,13 +12,14 @@ import {
   type DoorTriggerArea,
 } from "../config/constants";
 
-export const TEAM_SELF_OBS_DIM = 33;
-export const TEAM_ENT_OBS_DIM = 22;
+export const TEAM_SELF_OBS_DIM = 43;
+export const TEAM_ENT_OBS_DIM = 32;
 export const TEAM_NUM_SLOTS_2V2 = 3; // [Ally0, Enemy0, Enemy1]
-export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 99
+export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 139
 
 const FLOOR_WIDTH = 895.0;
 const FLOOR_HEIGHT = 245.0;
+const VEL_NORM_PX_S = 480.0;
 
 export const CLASS_ORDER = [
   "Battle Warrior",
@@ -210,7 +211,8 @@ export function buildTeamEntityObservation2v2(
   selfClassName: string,
   skillsReady: number[] = [1, 1, 1, 1],
   inCombat = false,
-  outOfCombatTimer = 0.0
+  outOfCombatTimer = 0.0,
+  skillsCdFracs: number[] = [0, 0, 0, 0]
 ): TeamObs2v2Result {
   const obs = new Float32Array(TEAM_TOTAL_OBS_DIM_2V2);
   const self = tracker.getSelf();
@@ -253,6 +255,32 @@ export function buildTeamEntityObservation2v2(
   const hopsMid = Math.min(1.0, getGraphHops(myCell, "Crosslower") / 5.0);
   const hopsOpp = Math.min(1.0, getGraphHops(myCell, oppGoal) / 5.0);
 
+  // Ally regroup sensors (0 in 1v1 or when already in same room as alive ally)
+  const aliveAlly = allies.find((a) => a.alive) ?? null;
+  let allyDx = 0.0;
+  let allyDy = 0.0;
+  let allyHops = 0.0;
+  if (aliveAlly) {
+    const allyCell = canonicalCellName(aliveAlly.cell);
+    if (allyCell.toLowerCase() !== myCell.toLowerCase()) {
+      const allyDoor = bestDoorToGoal(myCell, self.pvpTeam, allyCell);
+      if (allyDoor) {
+        [allyDx, allyDy] = doorRelVec(myCell, myX, myY, allyDoor, true);
+      }
+      allyHops = Math.min(1.0, getGraphHops(myCell, allyCell) / 5.0);
+    }
+  }
+
+  const selfHasPs = self.activeAuras.has("prepared strike") ? 1.0 : 0.0;
+  const selfHasOg = self.activeAuras.has("on guard") ? 1.0 : 0.0;
+  const selfHasTa = self.activeAuras.has("thin air") ? 1.0 : 0.0;
+  const selfHasDrumsOrHot =
+    self.activeAuras.has("drums of war") ||
+    self.activeAuras.has("healing reel") ||
+    self.activeAuras.has("radiance")
+      ? 1.0
+      : 0.0;
+
   obs[0] = Math.min(1.0, Math.max(0.0, self.hp_norm));
   obs[1] = Math.min(1.0, Math.max(0.0, self.mp_norm));
   obs[2] = Math.min(1.0, Math.max(0.0, self.sp_norm));
@@ -279,14 +307,24 @@ export function buildTeamEntityObservation2v2(
   obs[23] = hopsMid;
   obs[24] = hopsOpp;
   obs[25] = Math.min(1.0, Math.max(0.0, self.shieldHp / Math.max(1.0, self.maxHp)));
-  obs[26] = self.tauntSourceName ? 1.0 : 0.0;
+  obs[26] = Math.min(1.0, Math.max(0.0, skillsCdFracs[0] ?? 0.0));
+  obs[27] = Math.min(1.0, Math.max(0.0, skillsCdFracs[1] ?? 0.0));
+  obs[28] = Math.min(1.0, Math.max(0.0, skillsCdFracs[2] ?? 0.0));
+  obs[29] = Math.min(1.0, Math.max(0.0, skillsCdFracs[3] ?? 0.0));
+  obs[30] = selfHasPs;
+  obs[31] = selfHasOg;
+  obs[32] = selfHasTa;
+  obs[33] = selfHasDrumsOrHot;
+  obs[34] = allyDx;
+  obs[35] = allyDy;
+  obs[36] = allyHops;
 
   const selfCid = resolveClassId(selfClassName || self.className);
   for (let c = 0; c < 6; c++) {
-    obs[27 + c] = c === selfCid ? 1.0 : 0.0;
+    obs[37 + c] = c === selfCid ? 1.0 : 0.0;
   }
 
-  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1
+  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (32 dims each)
   for (let si = 0; si < TEAM_NUM_SLOTS_2V2; si++) {
     const off = TEAM_SELF_OBS_DIM + si * TEAM_ENT_OBS_DIM;
     const ent = slots[si];
@@ -305,6 +343,8 @@ export function buildTeamEntityObservation2v2(
     let meleeDy = 0.0;
     let inMelee = 0.0;
     let inRanged = 0.0;
+    let entVx = 0.0;
+    let entVy = 0.0;
 
     if (sameCell) {
       const dx = ent.x - myX;
@@ -315,6 +355,8 @@ export function buildTeamEntityObservation2v2(
       meleeDy = Math.min(1.0, Math.max(-1.0, dy / 32.0));
       inMelee = Math.abs(dx) <= 340.0 && Math.abs(dy) <= 32.0 ? 1.0 : 0.0;
       inRanged = Math.abs(dx) <= 840.0 && Math.abs(dy) <= 180.0 ? 1.0 : 0.0;
+      entVx = Math.min(1.0, Math.max(-1.0, (ent.vx ?? 0.0) / VEL_NORM_PX_S));
+      entVy = Math.min(1.0, Math.max(-1.0, (ent.vy ?? 0.0) / VEL_NORM_PX_S));
     }
 
     let hasBuffOrHot = ent.shieldHp > 0;
@@ -323,6 +365,7 @@ export function buildTeamEntityObservation2v2(
       if (a.isBuffOrHot) hasBuffOrHot = true;
       if (a.isDebuff) hasDebuff = true;
     }
+    const entCid = resolveClassId(ent.className);
 
     obs[off + 0] = 1.0;
     obs[off + 1] = ent.alive ? 1.0 : 0.0;
@@ -344,8 +387,15 @@ export function buildTeamEntityObservation2v2(
     obs[off + 17] = hasBuffOrHot ? 1.0 : 0.0;
     obs[off + 18] = hasDebuff ? 1.0 : 0.0;
     obs[off + 19] = hopsNorm;
-    obs[off + 20] = self.tauntSourceName && self.tauntSourceName === ent.username ? 1.0 : 0.0;
-    obs[off + 21] = roleSupportFlag(ent.className);
+    obs[off + 20] = roleSupportFlag(ent.className);
+    obs[off + 21] = entVx;
+    obs[off + 22] = entVy;
+    for (let c = 0; c < 6; c++) {
+      obs[off + 23 + c] = c === entCid ? 1.0 : 0.0;
+    }
+    obs[off + 29] = ent.activeAuras.has("on guard") ? 1.0 : 0.0;
+    obs[off + 30] = ent.activeAuras.has("shadowblade") ? 1.0 : 0.0;
+    obs[off + 31] = ent.activeAuras.has("thin air") ? 1.0 : 0.0;
   }
 
   return { obs, slots };

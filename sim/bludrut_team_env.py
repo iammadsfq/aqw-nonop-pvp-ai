@@ -5,22 +5,27 @@ Generalized N-vs-N Bludrut Brawl Simulator (Default: 2v2; 3v3-ready with zero re
 100% Data-Driven from sim/data/aqw_classes_spec.json (all 6 verified Non-OP classes)
 and exact SWF Plate_28 door AABBs + asset_23 isSolid corner colliders.
 
-Observation Schema (Entity-Set, Permutation-Friendly):
-  - Self Features:   SELF_OBS_DIM = 33
+Observation Schema v3 (Entity-Set, Unified 1v1 + 2v2, 3v3-Ready):
+  - Self Features:   SELF_OBS_DIM = 43
       [0..16]  17 core state (hp, mp, sp, can_sprint, in_combat, ooc_frac, cell, x, y, alive,
                               s1..s4_ready, in_dmg_mult, out_dmg_mult, is_stunned)
       [17..24]  8 SWF obstacle-aware door sensors (mid_dx/dy, focus_opp_dx/dy, near_dx/dy, hops_mid, hops_opp)
-      [25..26]  2 team/shield/taunt self flags (shield_frac, is_taunted)
-      [27..32]  6 class one-hot (Warrior, Healer, Bard, Ninja, Defender, Dragonlord)
-  - Per-Entity Slot: ENT_OBS_DIM = 22  x  N_SLOTS (2v2: 3 = [Ally0, Enemy0, Enemy1]; 3v3: 5)
+      [25]      1 shield_frac (Safeguard intSG / max_hp)
+      [26..29]  4 skill cooldown progress fractions (s1..s4_cd_frac in [0, 1])
+      [30..33]  4 specific self buff flags (Prepared Strike, On Guard, Thin Air, Drums/HoT)
+      [34..36]  3 ally regroup sensors (ally_door_dx, ally_door_dy, ally_hops; 0 in 1v1 or same room)
+      [37..42]  6 class one-hot (Warrior, Healer, Bard, Ninja, Defender, Dragonlord)
+  - Per-Entity Slot: ENT_OBS_DIM = 32  x  N_SLOTS (2v2/1v1: 3 = [Ally0, Enemy0, Enemy1]; 3v3: 5)
       [0..14]  15 core entity state (is_valid, is_alive, is_ally, same_cell, cell, rel_x, rel_y,
                                      in_melee, hp_frac, mp_frac, in_dmg_mult, is_stunned,
                                      out_dmg_mult, melee_dx, melee_dy)
-      [15..21]  7 multi-class & team features (shield_frac, in_ranged, has_hot_or_buff,
-                                               has_debuff_or_shadowblade, hops_norm,
-                                               is_taunt_source, role_support_flag)
-  - Total Actor Obs (2v2): 33 + 3 * 22 = 99 dims
-  - Centralized CTDE Critic Obs (2v2): 99 + 25 = 124 dims
+      [15..20]  6 multi-class & team features (shield_frac, in_ranged, has_hot_or_buff,
+                                               has_debuff, hops_norm, role_support_flag)
+      [21..22]  2 entity velocity (ent_vx, ent_vy normalized by 480 px/s, 0 if different room)
+      [23..28]  6 entity class one-hot (exact class identity)
+      [29..31]  3 tactical counterplay aura flags (On Guard, Shadowblade, Thin Air)
+  - Total Actor Obs (Unified 1v1+2v2): 43 + 3 * 32 = 139 dims
+  - Centralized CTDE Critic Obs: 139 + 25 = 164 dims
 
 Action Space (Decoupled Compound + Entity-Pointer Target Head):
   - combat_act: 0=NONE, 1..4=S1..S4 (Auto Attack runs automatically on selected hostile target)
@@ -115,8 +120,9 @@ MAX_DISP_PX = 300.0
 SIM_TIMESTEP = 0.10
 DEFAULT_MAX_MATCH_TIME = 1200.0
 
-SELF_OBS_DIM = 33
-ENT_OBS_DIM = 22
+SELF_OBS_DIM = 43
+ENT_OBS_DIM = 32
+VEL_NORM_PX_S = 480.0
 PRIV_PER_SLOT_DIM = 5   # 4 CDs + SP
 GLOBAL_CRITIC_EXTRA = 10
 
@@ -235,6 +241,9 @@ class TeamEntity:
     dest_y: float = 0.0
     move_speed: float = 0.0
     is_moving: bool = False
+    vx: float = 0.0
+    vy: float = 0.0
+    is_active_in_match: bool = True
 
     def apply_profile(self, profile: ClassProfile) -> None:
         self.profile = profile
@@ -250,38 +259,34 @@ class TeamEntity:
         return any(a.is_stun and a.duration_rem > 0.0 for a in self.active_auras.values())
 
     @property
-    def taunt_source_id(self) -> str:
-        for a in self.active_auras.values():
-            if a.is_taunt and a.duration_rem > 0.0 and a.source_id:
-                return a.source_id
-        return ""
-
-    @property
     def incoming_dmg_mult(self) -> float:
-        mult = self.profile.base_cai
+        # Verified additive stacking from AQW server `stu` packets (Warrior 0.9 + On Guard -0.50 = 0.40)
+        val = self.profile.base_cai
         for a in self.active_auras.values():
             if a.duration_rem > 0.0 and "cai" in a.effects:
-                mult *= max(0.1, 1.0 + a.effects["cai"] * a.stacks)
-        return max(0.1, mult)
+                val += a.effects["cai"] * a.stacks
+        return float(max(0.1, val))
+
+    @property
+    def all_out_mult(self) -> float:
+        # Verified additive $cao stacking (Bard 1.0 + Drums +0.20 = 1.20; Warrior 1.0 + Dissonance -0.15 = 0.85)
+        val = self.profile.base_cao
+        for a in self.active_auras.values():
+            if a.duration_rem > 0.0 and "cao" in a.effects:
+                val += a.effects["cao"] * a.stacks
+        return float(max(0.1, val))
 
     @property
     def outgoing_dmg_mult(self) -> float:
-        mult = self.profile.base_cao * self.profile.base_cpo
+        cpo = self.profile.base_cpo
         for a in self.active_auras.values():
-            if a.duration_rem > 0.0:
-                if "cao" in a.effects:
-                    mult *= max(0.1, 1.0 + a.effects["cao"] * a.stacks)
-                if "cpo" in a.effects:
-                    mult *= max(0.1, 1.0 + a.effects["cpo"] * a.stacks)
-        return max(0.1, mult)
+            if a.duration_rem > 0.0 and "cpo" in a.effects:
+                cpo += a.effects["cpo"] * a.stacks
+        return float(max(0.1, self.all_out_mult * max(0.1, cpo)))
 
     @property
     def magical_out_mult(self) -> float:
-        mult = self.profile.base_cao * self.profile.base_cmo
-        for a in self.active_auras.values():
-            if a.duration_rem > 0.0 and "cao" in a.effects:
-                mult *= max(0.1, 1.0 + a.effects["cao"] * a.stacks)
-        return max(0.1, mult)
+        return float(max(0.1, self.all_out_mult * self.profile.base_cmo))
 
     @property
     def dodge_rate(self) -> float:
@@ -374,6 +379,9 @@ class TeamEntity:
         self.dest_y = y
         self.move_speed = 0.0
         self.is_moving = False
+        self.vx = 0.0
+        self.vy = 0.0
+        self.is_active_in_match = True
 
     def clear_step_stats(self) -> None:
         self.step_dmg_dealt = 0.0
@@ -481,12 +489,19 @@ class BludrutTeamEnv:
         max_match_time: float = DEFAULT_MAX_MATCH_TIME,
         arena_colosseum: bool = False,
         colosseum_doors: bool = False,
+        prob_1v1: float = 0.0,
+        force_1v1: bool = False,
+        weapon_rng_mode: str = "unstable",
     ):
         assert team_size in (2, 3), f"team_size must be 2 or 3, got {team_size}"
         self.team_size = team_size
         self.n_agents = 2 * team_size
         self.n_slots, self.actor_obs_dim, self.critic_obs_dim = get_obs_dims(team_size)
         self.rng = random.Random(seed)
+        self.prob_1v1 = float(prob_1v1) if team_size == 2 else 0.0
+        self.force_1v1 = bool(force_1v1) if team_size == 2 else False
+        self.is_1v1_episode = self.force_1v1
+        self.weapon_rng_mode = weapon_rng_mode  # "unstable" (0-60: U[0,2]) or "stable" (30-30: 1.0)
 
         self.fixed_blue_classes = validate_team_comp(blue_classes, team_size) if blue_classes else None
         self.fixed_red_classes = validate_team_comp(red_classes, team_size) if red_classes else None
@@ -502,6 +517,8 @@ class BludrutTeamEnv:
 
         self.match_time = 0.0
         self.regen_timer = 0.0
+        self.round_active = True
+        self.round_stall_timer = 0.0
         self.team_kills = [0, 0]
         self.team_deaths = [0, 0]
         self.npc_aggro: Dict[int, Optional[TeamEntity]] = {}
@@ -604,8 +621,14 @@ class BludrutTeamEnv:
     ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
         self.match_time = 0.0
         self.regen_timer = 0.0
+        self.round_active = True
+        self.round_stall_timer = 0.0
         self.team_kills = [0, 0]
         self.team_deaths = [0, 0]
+        self.is_1v1_episode = (
+            self.team_size == 2
+            and (self.force_1v1 or (self.prob_1v1 > 0.0 and self.rng.random() < self.prob_1v1))
+        )
 
         if blue_classes is not None:
             valid_b = validate_team_comp(blue_classes, self.team_size)
@@ -627,7 +650,7 @@ class BludrutTeamEnv:
 
         if self.arena_colosseum:
             if not self.colosseum_doors:
-                # Stage 1: Pure 2v2 Colosseum duel in Crosslower
+                # Stage 1: Pure Colosseum duel in Crosslower (supports both 1v1 & 2v2!)
                 for p in self.players:
                     if p.team == 0:
                         px = self.rng.uniform(110.0, 440.0)
@@ -637,7 +660,7 @@ class BludrutTeamEnv:
                     p.reset("Crosslower", px, py)
                     p.touched_mid = True
             else:
-                # Stage 2: 25% Crosslower 2v2, 75% split 1-2 hops around Mid so door navigation is dense in rollouts
+                # Stage 2: 25% Crosslower, 75% Mid vs B1 / split 1-2 hops around Mid
                 if self.rng.random() < 0.25:
                     for p in self.players:
                         px = self.rng.uniform(150.0, 810.0)
@@ -655,34 +678,59 @@ class BludrutTeamEnv:
                         p.reset(c, self.rng.uniform(160.0, 800.0), self.rng.uniform(325.0, 430.0))
                         p.touched_mid = True
         else:
-            # Stage 3: Full 16-Screen Mixed-Spawn Curriculum (35% Full-Map / 35% Cross-Room / 30% Same-Room)
+            # Stage 3: Official Non-OP Round Curriculum
+            # 35% Mid vs B1 Round Start | 20% Lagging-Ally Regroup | 25% Safezone Opening | 20% Mid Brawl
             r_spawn = self.rng.random()
-            if r_spawn < 0.35:
+            if r_spawn < 0.35 or (self.is_1v1_episode and r_spawn < 0.55):
+                # 1 team holds Mid (Crosslower), other team stages together in their B1 (Morale0A / Morale1A)
+                mid_team = self.rng.choice((0, 1))
+                for p in self.players:
+                    if p.team == mid_team:
+                        px = self.rng.uniform(260.0, 700.0)
+                        py = self.rng.uniform(325.0, 445.0)
+                        p.reset("Crosslower", px, py)
+                    else:
+                        b1_cell = "Morale0A" if p.team == 0 else "Morale1A"
+                        px = self.rng.uniform(520.0, 760.0) if p.team == 0 else self.rng.uniform(200.0, 440.0)
+                        py = self.rng.uniform(325.0, 435.0)
+                        p.reset(b1_cell, px, py)
+                    p.touched_mid = True
+            elif r_spawn < 0.55:
+                # Lagging-Ally Regroup Start (2v2): 1 ally ready at B1, 1 ally 1-2 rooms behind, enemies in Mid
+                lag_team = self.rng.choice((0, 1))
+                lag_slot = self.rng.choice((0, 1))
+                for p in self.players:
+                    if p.team != lag_team:
+                        p.reset("Crosslower", self.rng.uniform(260.0, 700.0), self.rng.uniform(325.0, 445.0))
+                    else:
+                        side = "0" if p.team == 0 else "1"
+                        if p.slot_in_team == lag_slot:
+                            c = self.rng.choice((f"Morale{side}B", f"Morale{side}C"))
+                        else:
+                            c = f"Morale{side}A"
+                        p.reset(c, self.rng.uniform(220.0, 740.0), self.rng.uniform(325.0, 435.0))
+                    p.touched_mid = True
+            elif r_spawn < 0.80:
+                # Official Safezone Opening (Enter0 vs Enter1)
                 for p in self.players:
                     sz = "Enter0" if p.team == 0 else "Enter1"
                     jitter = (p.slot_in_team - 0.5) * 35.0
                     p.reset(sz, SAFEZONE_SPAWN[sz]["x"] + jitter, SAFEZONE_SPAWN[sz]["y"])
-            elif r_spawn < 0.70:
-                cross_cells = [
-                    "Crosslower", "Crossupper", "Crossupper",
-                    "Morale0A", "Morale0B", "Morale0C",
-                    "Morale1A", "Morale1B", "Morale1C",
-                    "Captain0", "Captain1",
-                    "Resource0A", "Resource0B", "Resource1A", "Resource1B",
-                ]
-                b_cell = self.rng.choice(cross_cells)
-                r_cell = self.rng.choice([c for c in cross_cells if c != b_cell])
-                for p in self.players:
-                    c = b_cell if p.team == 0 else r_cell
-                    if p.slot_in_team > 0 and self.rng.random() < 0.35:
-                        c = self.rng.choice(cross_cells)
-                    p.reset(c, self.rng.uniform(140.0, 820.0), self.rng.uniform(315.0, 435.0))
-                    p.touched_mid = True
             else:
-                duel_cell = self.rng.choice(["Crosslower", "Crosslower", "Crossupper", "Morale0A", "Morale1A"])
+                # Mid Brawl (both teams directly in Crosslower)
                 for p in self.players:
-                    p.reset(duel_cell, self.rng.uniform(135.0, 845.0), self.rng.uniform(315.0, 470.0))
+                    px = self.rng.uniform(135.0, 450.0) if p.team == 0 else self.rng.uniform(510.0, 845.0)
+                    p.reset("Crosslower", px, self.rng.uniform(315.0, 465.0))
                     p.touched_mid = True
+
+        # In 1v1 episodes, deactivate slot 1 on both teams so obs slots [Ally0, Enemy1] are cleanly masked out!
+        if self.is_1v1_episode:
+            for inactive_idx in (1, self.team_size + 1):
+                p = self.players[inactive_idx]
+                p.is_active_in_match = False
+                p.is_alive = False
+                p.hp = 0.0
+                p.respawn_timer = 999999.0
 
         self._init_npcs()
         return self.get_all_obs(), self.get_all_critic_obs()
@@ -756,7 +804,7 @@ class BludrutTeamEnv:
         return best_vec
 
     def _nearest_alive_enemy(self, me: TeamEntity) -> Optional[TeamEntity]:
-        enemies = [p for p in self.players if p.team != me.team and p.is_alive]
+        enemies = [p for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive]
         if not enemies:
             return None
         return min(
@@ -766,6 +814,13 @@ class BludrutTeamEnv:
                 math.hypot(e.x - me.x, e.y - me.y) if e.cell == me.cell else 9999.0,
             ),
         )
+
+    def _active_alive_ally(self, me: TeamEntity) -> Optional[TeamEntity]:
+        allies = [
+            p for p in self.players
+            if p.team == me.team and p.ent_id != me.ent_id and p.is_active_in_match and p.is_alive
+        ]
+        return allies[0] if allies else None
 
     def _extract_self_features(self, me: TeamEntity) -> List[float]:
         cell_idx = float(SCREEN_INDICES.get(me.cell, 0)) / 15.0
@@ -785,11 +840,34 @@ class BludrutTeamEnv:
         hops_opp = min(1.0, CELL_GRAPH_DIST.get((me.cell, opp_goal), 5) / 5.0)
 
         s_ready = []
+        s_cd_frac = []
+        cd_mult = 1.0 - me.cdr
         for idx in (2, 3, 4, 5):
             sk = me.profile.skills.get(idx)
             cost = (sk.mana_cost * me.mana_cost_mult) if sk else 999.0
             ok = (sk is not None) and (me.cooldowns[idx] <= 0.0) and (me.gcd_rem <= 0.0) and (me.mp >= cost)
             s_ready.append(1.0 if ok else 0.0)
+            eff_cd = max(0.5, sk.cooldown * cd_mult) if sk else 1.0
+            s_cd_frac.append(min(1.0, max(0.0, me.cooldowns[idx] / eff_cd)))
+
+        # 4 specific self buff flags (Prepared Strike, On Guard, Thin Air, Drums/HoT)
+        has_ps = 1.0 if "Prepared Strike" in me.active_auras else 0.0
+        has_og = 1.0 if "On Guard" in me.active_auras else 0.0
+        has_ta = 1.0 if "Thin Air" in me.active_auras else 0.0
+        has_drums_hot = 1.0 if (
+            "Drums of War" in me.active_auras
+            or "Healing Reel" in me.active_auras
+            or "Radiance" in me.active_auras
+        ) else 0.0
+
+        # Ally regroup sensors (0 in 1v1 or when already in same room as ally)
+        ally = self._active_alive_ally(me)
+        if ally is not None and ally.cell != me.cell:
+            ally_door = self._best_door_to_goal(me, ally.cell)
+            ally_dx, ally_dy = self._door_rel_vec(me, ally_door) if ally_door else (0.0, 0.0)
+            ally_hops = min(1.0, CELL_GRAPH_DIST.get((me.cell, ally.cell), 5) / 5.0)
+        else:
+            ally_dx, ally_dy, ally_hops = 0.0, 0.0, 0.0
 
         class_oh = [1.0 if i == me.profile.class_id else 0.0 for i in range(NUM_CLASSES)]
 
@@ -813,11 +891,19 @@ class BludrutTeamEnv:
             near_dx, near_dy,
             hops_mid, hops_opp,
             min(1.0, me.shield_hp / max(1.0, me.max_hp)),
-            1.0 if me.taunt_source_id else 0.0,
+            s_cd_frac[0], s_cd_frac[1], s_cd_frac[2], s_cd_frac[3],
+            has_ps, has_og, has_ta, has_drums_hot,
+            ally_dx, ally_dy, ally_hops,
             *class_oh,
         ]
 
     def _extract_entity_features(self, me: TeamEntity, other: TeamEntity) -> List[float]:
+        if not other.is_active_in_match:
+            out = [0.0] * ENT_OBS_DIM
+            out[10] = 0.5
+            out[12] = 0.5
+            return out
+
         is_ally = 1.0 if other.team == me.team else 0.0
         same_cell = 1.0 if (me.cell == other.cell and other.is_alive) else 0.0
         other_cell_idx = float(SCREEN_INDICES.get(other.cell, 0)) / 15.0
@@ -830,11 +916,18 @@ class BludrutTeamEnv:
             melee_dy = float(np.clip((other.y - me.y) / MELEE_RANGE_Y, -1.0, 1.0))
             in_melee = 1.0 if (abs(other.x - me.x) <= MELEE_RANGE_X and abs(other.y - me.y) <= MELEE_RANGE_Y) else 0.0
             in_ranged = 1.0 if (abs(other.x - me.x) <= RANGED_RANGE_X and abs(other.y - me.y) <= RANGED_RANGE_Y) else 0.0
+            ent_vx = float(np.clip(other.vx / VEL_NORM_PX_S, -1.0, 1.0))
+            ent_vy = float(np.clip(other.vy / VEL_NORM_PX_S, -1.0, 1.0))
         else:
             rel_x = rel_y = melee_dx = melee_dy = 0.0
             in_melee = in_ranged = 0.0
+            ent_vx = ent_vy = 0.0
 
         role_support_flag = 1.0 if other.profile.is_support else (0.5 if other.profile.is_tank else 0.0)
+        ent_class_oh = [1.0 if i == other.profile.class_id else 0.0 for i in range(NUM_CLASSES)]
+        ent_on_guard = 1.0 if "On Guard" in other.active_auras else 0.0
+        ent_shadowblade = 1.0 if "Shadowblade" in other.active_auras else 0.0
+        ent_thin_air = 1.0 if "Thin Air" in other.active_auras else 0.0
 
         return [
             1.0,  # is_valid
@@ -857,8 +950,13 @@ class BludrutTeamEnv:
             1.0 if other.has_buff_or_hot() else 0.0,
             1.0 if other.has_debuff() else 0.0,
             hops_norm,
-            1.0 if (me.taunt_source_id == other.ent_id) else 0.0,
             role_support_flag,
+            ent_vx,
+            ent_vy,
+            *ent_class_oh,
+            ent_on_guard,
+            ent_shadowblade,
+            ent_thin_air,
         ]
 
     def get_obs(self, me: TeamEntity) -> np.ndarray:
@@ -881,12 +979,13 @@ class BludrutTeamEnv:
             ])
         my_k = self.team_kills[me.team]
         op_k = self.team_kills[1 - me.team]
-        allies_alive = sum(1 for p in self.players if p.team == me.team and p.is_alive) / self.team_size
-        enemies_alive = sum(1 for p in self.players if p.team != me.team and p.is_alive) / self.team_size
-        allies_here = sum(1 for p in self.players if p.team == me.team and p.is_alive and p.cell == me.cell) / self.team_size
-        enemies_here = sum(1 for p in self.players if p.team != me.team and p.is_alive and p.cell == me.cell) / self.team_size
-        team_hp_my = sum(p.hp / p.max_hp for p in self.players if p.team == me.team and p.is_alive) / self.team_size
-        team_hp_op = sum(p.hp / p.max_hp for p in self.players if p.team != me.team and p.is_alive) / self.team_size
+        eff_ts = 1 if self.is_1v1_episode else self.team_size
+        allies_alive = sum(1 for p in self.players if p.team == me.team and p.is_active_in_match and p.is_alive) / eff_ts
+        enemies_alive = sum(1 for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive) / eff_ts
+        allies_here = sum(1 for p in self.players if p.team == me.team and p.is_active_in_match and p.is_alive and p.cell == me.cell) / eff_ts
+        enemies_here = sum(1 for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive and p.cell == me.cell) / eff_ts
+        team_hp_my = sum(p.hp / p.max_hp for p in self.players if p.team == me.team and p.is_active_in_match and p.is_alive) / eff_ts
+        team_hp_op = sum(p.hp / p.max_hp for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive) / eff_ts
         priv.extend([
             float(np.clip((my_k - op_k) / max(1.0, float(self.target_kills)), -1.0, 1.0)),
             my_k / max(1.0, float(self.target_kills)),
@@ -926,7 +1025,7 @@ class BludrutTeamEnv:
         t_mask[0, 0] = True  # dummy valid target when NONE
         m_mask[0] = True
 
-        if not me.is_alive or me.is_stunned or me.is_resting:
+        if not me.is_active_in_match or not me.is_alive or me.is_stunned or me.is_resting:
             return c_mask, t_mask, m_mask
 
         m_mask[1] = True
@@ -937,14 +1036,7 @@ class BludrutTeamEnv:
             return c_mask, t_mask, m_mask
 
         targets = self.get_target_list(me)
-        taunt_id = me.taunt_source_id
-        taunt_tgt_idx = -1
-        if taunt_id:
-            for ti, ent in enumerate(targets):
-                if ent.ent_id == taunt_id and ent.is_alive and ent.cell == me.cell:
-                    taunt_tgt_idx = ti
-                    break
-
+        # Note: Taunt (Focus) has ZERO effect in AQW PvP — players freely choose any enemy in range.
         for act_i in range(1, 5):
             skill = me.profile.skills.get(act_i + 1)
             if skill is None:
@@ -958,22 +1050,14 @@ class BludrutTeamEnv:
                 c_mask[act_i] = True
             elif skill.tgt == "f":
                 for ti, ent in enumerate(targets):
-                    if ent.team == me.team and ent.is_alive and skill_in_range(me, ent, skill):
+                    if ent.team == me.team and ent.is_active_in_match and ent.is_alive and skill_in_range(me, ent, skill):
                         t_mask[act_i, ti] = True
                 if t_mask[act_i].any():
                     c_mask[act_i] = True
             else:
-                # Hostile skill: enforce Taunt (Focus) if taunter is alive & in range
                 for ti, ent in enumerate(targets):
-                    if ent.team != me.team and ent.is_alive and skill_in_range(me, ent, skill):
-                        if taunt_tgt_idx >= 0 and ti != taunt_tgt_idx:
-                            continue
+                    if ent.team != me.team and ent.is_active_in_match and ent.is_alive and skill_in_range(me, ent, skill):
                         t_mask[act_i, ti] = True
-                # Fallback if taunter is out of melee range (e.g. kiting): allow any enemy in range
-                if not t_mask[act_i].any() and taunt_tgt_idx >= 0:
-                    for ti, ent in enumerate(targets):
-                        if ent.team != me.team and ent.is_alive and skill_in_range(me, ent, skill):
-                            t_mask[act_i, ti] = True
                 if t_mask[act_i].any():
                     c_mask[act_i] = True
 
@@ -1009,9 +1093,19 @@ class BludrutTeamEnv:
                 p_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
             else:
                 p_door_dist = 0.0
+            ally = self._active_alive_ally(p)
+            ally_goal = ally.cell if ally is not None else p.cell
+            ally_hops = CELL_GRAPH_DIST.get((p.cell, ally_goal), 0) if ally is not None else 0
+            ally_door = self._best_door_to_goal(p, ally_goal) if (ally is not None and p.cell != ally_goal) else None
+            if ally_door is not None:
+                adx, ady = self._door_rel_vec(p, ally_door)
+                ally_door_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
+            else:
+                ally_door_dist = 0.0
             prev_state.append({
                 "hp": p.hp, "cell": p.cell, "x": p.x, "y": p.y, "alive": p.is_alive,
                 "opp_goal": p_goal, "opp_hops": p_hops, "door_dist": p_door_dist,
+                "ally_goal": ally_goal, "ally_hops": ally_hops, "ally_door_dist": ally_door_dist,
             })
 
         # 1. Tick Status, Respawns, Shields, HoTs & DoTs
@@ -1021,15 +1115,25 @@ class BludrutTeamEnv:
         for npc in self.npcs.values():
             self._tick_entity_status(npc, is_regen_tick)
 
-        # 2. Movement Phase (exact SWF Plate_28 + isSolid physics)
-        for p, act in zip(self.players, acts):
+        # 2. Movement Phase (exact SWF Plate_28 + isSolid physics) + EMA Velocity update
+        for i, (p, act) in enumerate(zip(self.players, acts)):
             self._process_movement(p, act)
+            if p.is_active_in_match and p.is_alive and p.cell == prev_state[i]["cell"]:
+                inst_vx = float(np.clip((p.x - prev_state[i]["x"]) / self.DT, -650.0, 650.0))
+                inst_vy = float(np.clip((p.y - prev_state[i]["y"]) / self.DT, -650.0, 650.0))
+                p.vx = 0.5 * p.vx + 0.5 * inst_vx
+                p.vy = 0.5 * p.vy + 0.5 * inst_vy
+            else:
+                p.vx = 0.0
+                p.vy = 0.0
 
         # 3. Combat Phase (shuffled execution order per step to prevent slot-0 tie bias)
         order = list(range(self.n_agents))
         self.rng.shuffle(order)
         for i in order:
             p = self.players[i]
+            if not p.is_active_in_match:
+                continue
             act = acts[i]
             self._process_auto_attack(p, act.target_act)
             self._process_manual_skill(p, act.combat_act, act.target_act)
@@ -1037,13 +1141,24 @@ class BludrutTeamEnv:
         # 4. Bludrut NPC Aggro Attacks
         self._process_npcs()
 
-        # 5. Lethal Events & Scoring
+        # 5. Lethal Events, Scoring & Official Non-OP Round Lifecycle
         team_deaths_step = [0, 0]
         killer_ids: List[str] = []
+        any_combat_dmg = False
         for i, p in enumerate(self.players):
+            if not p.is_active_in_match:
+                continue
+            if p.step_dmg_dealt > 0.0 or p.step_dmg_taken > 0.0:
+                any_combat_dmg = True
             if prev_state[i]["alive"] and not p.is_alive:
                 self.team_deaths[p.team] += 1
                 team_deaths_step[p.team] += 1
+                # Round ends immediately on any kill -> surviving team may legally return to Safezone to reset
+                self.round_active = False
+                self.round_stall_timer = 0.0
+                for q in self.players:
+                    if q.is_active_in_match and q.is_alive and q.team != p.team:
+                        q.can_enter_sz = True
                 if p.last_damaged_by_team == (1 - p.team):
                     self.team_kills[1 - p.team] += 1
                     if p.last_damaged_by_id:
@@ -1051,24 +1166,52 @@ class BludrutTeamEnv:
                 p.last_damaged_by_team = None
                 p.last_damaged_by_id = ""
 
+        # Check if a new round starts (all active players alive again and someone leaves SZ or deals damage)
+        active_players = [p for p in self.players if p.is_active_in_match]
+        if not self.round_active and all(p.is_alive for p in active_players):
+            if any(p.cell not in ("Enter0", "Enter1") for p in active_players) and all(not p.is_resting for p in active_players):
+                # Start new round once both teams have left resting or any combat begins
+                b_out = any(p.team == 0 and p.cell not in ("Enter0", "Enter1") for p in active_players)
+                r_out = any(p.team == 1 and p.cell not in ("Enter0", "Enter1") for p in active_players)
+                if (b_out and r_out) or any_combat_dmg:
+                    self.round_active = True
+                    self.round_stall_timer = 0.0
+                    for p in active_players:
+                        p.can_enter_sz = False
+
+        if self.round_active:
+            if any_combat_dmg:
+                self.round_stall_timer = 0.0
+            else:
+                self.round_stall_timer += self.DT
+        else:
+            self.round_stall_timer = 0.0
+
         # Update Zone Mode Triggers
         for p in self.players:
+            if not p.is_active_in_match:
+                continue
             if not p.is_alive:
                 p.touched_mid = False
                 p.can_enter_sz = False
             else:
                 if p.cell == "Crosslower":
                     p.touched_mid = True
-                    for e in self.players:
-                        if e.team != p.team:
-                            e.can_enter_sz = False
-                if any(e.is_alive and e.cell == p.cell for e in self.players if e.team != p.team):
+                    if self.round_active:
+                        for e in active_players:
+                            if e.team != p.team:
+                                e.can_enter_sz = False
+                if any(e.is_alive and e.cell == p.cell for e in active_players if e.team != p.team):
                     p.touched_mid = True
-                    p.can_enter_sz = False
+                    if self.round_active:
+                        p.can_enter_sz = False
 
         # 6. Team-Coordinated Markovian Rewards
         rewards: List[float] = []
         for i, p in enumerate(self.players):
+            if not p.is_active_in_match:
+                rewards.append(0.0)
+                continue
             disp = math.hypot(p.x - prev_state[i]["x"], p.y - prev_state[i]["y"])
             r = self._compute_agent_reward(
                 me=p,
@@ -1076,6 +1219,9 @@ class BludrutTeamEnv:
                 prev_opp_goal=prev_state[i]["opp_goal"],
                 prev_opp_hops=prev_state[i]["opp_hops"],
                 prev_door_dist=prev_state[i]["door_dist"],
+                prev_ally_goal=prev_state[i]["ally_goal"],
+                prev_ally_hops=prev_state[i]["ally_hops"],
+                prev_ally_door_dist=prev_state[i]["ally_door_dist"],
                 me_disp=disp,
                 died_this_step=(prev_state[i]["alive"] and not p.is_alive),
                 got_kill=(p.ent_id in killer_ids),
@@ -1101,11 +1247,14 @@ class BludrutTeamEnv:
             done = True
 
         if done:
+            eff_ts = 1 if self.is_1v1_episode else self.team_size
             for i, p in enumerate(self.players):
+                if not p.is_active_in_match:
+                    continue
                 if winner is None:
-                    my_hp_sum = sum(q.hp / q.max_hp for q in self.players if q.team == p.team and q.is_alive)
-                    op_hp_sum = sum(q.hp / q.max_hp for q in self.players if q.team != p.team and q.is_alive)
-                    rewards[i] += -20.0 + ((my_hp_sum - op_hp_sum) / self.team_size) * 10.0
+                    my_hp_sum = sum(q.hp / q.max_hp for q in active_players if q.team == p.team and q.is_alive)
+                    op_hp_sum = sum(q.hp / q.max_hp for q in active_players if q.team != p.team and q.is_alive)
+                    rewards[i] += -20.0 + ((my_hp_sum - op_hp_sum) / eff_ts) * 10.0
                 elif p.team == winner:
                     rewards[i] += 50.0
                 else:
@@ -1118,8 +1267,9 @@ class BludrutTeamEnv:
             "red_deaths": self.team_deaths[1],
             "match_time": self.match_time,
             "winner": winner,
-            "blue_classes": [p.role_name for p in self.players[:self.team_size]],
-            "red_classes": [p.role_name for p in self.players[self.team_size:]],
+            "is_1v1": self.is_1v1_episode,
+            "blue_classes": [p.role_name for p in self.players[:self.team_size] if p.is_active_in_match],
+            "red_classes": [p.role_name for p in self.players[self.team_size:] if p.is_active_in_match],
         }
         return self.get_all_obs(), self.get_all_critic_obs(), rewards, done, info
 
@@ -1127,6 +1277,8 @@ class BludrutTeamEnv:
     # TICK STATUS, HoTs, DoTs & RESPAWN
     # --------------------------------------------------------------------------
     def _tick_entity_status(self, ent: TeamEntity, is_regen_tick: bool) -> None:
+        if not ent.is_active_in_match:
+            return
         if not ent.is_alive:
             ent.sprint_rem = 0.0
             ent.respawn_timer = max(0.0, ent.respawn_timer - self.DT)
@@ -1196,6 +1348,8 @@ class BludrutTeamEnv:
         ent.attempted_move = False
         ent.hit_solid_wall = False
         ent.scraped_boundary = False
+        if not ent.is_active_in_match:
+            return
         sz_cell = "Enter0" if ent.team == 0 else "Enter1"
 
         if ent.cell == sz_cell and ent.is_alive and ent.hp < ent.max_hp:
@@ -1342,10 +1496,10 @@ class BludrutTeamEnv:
             if ta.stacks < ta.max_stacks:
                 ta.stacks += 1
 
-        # Battle Bard Crescendo scaling DoT: escalates when target is attacked
+        # Battle Bard Crescendo scaling DoT: verified +33/hit (114 -> 147 -> 178 -> 211 -> 244)
         if "Crescendo" in tgt.active_auras:
             cr = tgt.active_auras["Crescendo"]
-            cr.dot_per_2s = min(380.0, cr.dot_per_2s + 45.0)
+            cr.dot_per_2s = min(280.0, cr.dot_per_2s + 33.0)
 
         if atk is not None:
             atk.step_dmg_dealt += actual_hp_dmg
@@ -1362,57 +1516,62 @@ class BludrutTeamEnv:
                 atk.can_enter_sz = True
         return actual_hp_dmg
 
-    def _compute_base_damage(self, atk: TeamEntity, skill: TeamSkillSpec) -> float:
-        # Calibrated to empirical Lv100 PvP hits from our server packets (Battle Warrior ~150 non-crit AA,
-        # Defender Retaliation 3.3x ~500 non-crit / ~1900-4000 crit, Dragonlord Cursed Blade ~2955 crit,
-        # Healer Heartbeat ~1000-1400, Bard Cantor's Lament ~250-500).
-        ap_base = atk.profile.w_dps * 0.92          # Warrior wDPS=163 -> 150.0 exact 1v1 parity!
-        sp_base = max(120.0, atk.profile.spell_power * 0.16)  # Wizard SP=1243 -> ~199 base
+    def _compute_base_damage(self, atk: TeamEntity, skill: TeamSkillSpec, mp_before_cast: float) -> float:
+        """
+        Exact Lv100 30-30 Stable Weapon formulas verified to +/-0.8 HP against live AQW server packets
+        across all 6 Non-OP classes (Battle Warrior, Battle Healer, Battle Bard, Classic Ninja,
+        Classic Defender, Classic Dragonlord).
+          - w_base = wDPS - AP/10 (~85.0 at Lv100 stable 30-30)
+          - AP2   = 2.0 * wDPS * dmg * $cao * $cpo
+          - SP2   = 2.0 * (w_base + SP/10) * dmg * $cao       (Bard Autoplay)
+          - SP1   = 1.0 * (w_base + SP/10) * dmg * $cao * $cmo (Bard Cantor's Lament)
+          - APSP2 = 2.0 * (w_base + (AP+SP)/10) * dmg * $cao  (Ninja Shadowblade/Shadowburn)
+          - HPSteal2 = 2.0 * wDPS * (0.60 + 2.10 * miss_hp) * $cao (Dragonlord Lifestealer)
+          - MPd      = 2.0 * wDPS * (0.60 + 2.10 * miss_mp) * $cao (Dragonlord Cursed Blade)
+          - cMPm     = 1000.0 * $cmo * $cao                        (Healer Heartbeat, flat)
+        """
+        w_ap = atk.profile.w_dps
+        w_base = w_ap - (atk.profile.attack_power / 10.0)
+        w_sp = w_base + (atk.profile.spell_power / 10.0)
+        w_apsp = w_base + ((atk.profile.attack_power + atk.profile.spell_power) / 10.0)
+
         dsrc = skill.dsrc
         if dsrc == "AP2":
-            return ap_base * skill.damage_mult * atk.outgoing_dmg_mult
-        if dsrc in ("SP1", "SP2"):
-            return sp_base * skill.damage_mult * atk.magical_out_mult
+            return 2.0 * w_ap * skill.damage_mult * atk.outgoing_dmg_mult
+        if dsrc == "SP2":
+            return 2.0 * w_sp * skill.damage_mult * atk.all_out_mult
+        if dsrc == "SP1":
+            return 1.0 * w_sp * skill.damage_mult * atk.magical_out_mult
         if dsrc == "APSP2":
-            return (0.55 * ap_base + 0.45 * sp_base) * skill.damage_mult * (0.5 * atk.outgoing_dmg_mult + 0.5 * atk.magical_out_mult)
+            return 2.0 * w_apsp * skill.damage_mult * atk.all_out_mult
         if dsrc == "HPSteal2":
-            # Dragonlord Lifestealer: scales with missing HP
             missing_frac = max(0.0, (atk.max_hp - atk.hp) / max(1.0, atk.max_hp))
-            return ap_base * (1.0 + 2.2 * missing_frac) * skill.damage_mult * atk.outgoing_dmg_mult
+            return 2.0 * w_ap * (0.60 + 2.10 * missing_frac) * atk.outgoing_dmg_mult
         if dsrc == "MPd":
-            # Dragonlord Cursed Blade: inversely proportional to current MP
-            missing_mp = max(0.0, 1.0 - (atk.mp / max(1.0, atk.max_mp)))
-            return ap_base * (0.65 + 1.85 * missing_mp) * skill.damage_mult * atk.outgoing_dmg_mult
+            missing_mp = max(0.0, 1.0 - (mp_before_cast / max(1.0, atk.max_mp)))
+            return 2.0 * w_ap * (0.60 + 2.10 * missing_mp) * atk.outgoing_dmg_mult
         if dsrc == "cMPm":
-            # Battle Healer Heartbeat: scales with current MP (observed ~650-1400 PvP)
-            mp_frac = max(0.2, atk.mp / max(1.0, atk.max_mp))
-            return sp_base * (0.85 + 1.15 * mp_frac) * atk.magical_out_mult
-        return ap_base * skill.damage_mult * atk.outgoing_dmg_mult
+            return 1000.0 * atk.magical_out_mult
+        return 2.0 * w_ap * skill.damage_mult * atk.outgoing_dmg_mult
 
     def _resolve_auto_target(self, atk: TeamEntity, preferred_tgt_idx: int) -> Optional[TeamEntity]:
         aa = atk.profile.skills.get(1)
         if aa is None:
             return None
-        # Taunt forces AA onto taunter if in melee range
-        taunt_id = atk.taunt_source_id
-        if taunt_id:
-            taunter = self.player_by_id.get(taunt_id)
-            if taunter and taunter.is_alive and skill_in_range(atk, taunter, aa):
-                return taunter
-        # Prefer the agent's selected hostile target if valid & in range
+        # Prefer the agent's selected hostile target if valid & in range (Taunt has no effect in PvP)
         targets = self.get_target_list(atk)
         if 0 <= preferred_tgt_idx < len(targets):
             pref = targets[preferred_tgt_idx]
-            if pref.team != atk.team and pref.is_alive and skill_in_range(atk, pref, aa):
+            if pref.team != atk.team and pref.is_active_in_match and pref.is_alive and skill_in_range(atk, pref, aa):
                 atk.auto_target_id = pref.ent_id
                 return pref
         # Otherwise stick to previous auto target or pick nearest enemy in range
         prev = self.player_by_id.get(atk.auto_target_id)
-        if prev and prev.team != atk.team and prev.is_alive and skill_in_range(atk, prev, aa):
+        if prev and prev.team != atk.team and prev.is_active_in_match and prev.is_alive and skill_in_range(atk, prev, aa):
             return prev
         in_rng = [
             e for e in self.players
-            if e.team != atk.team and e.is_alive and skill_in_range(atk, e, aa)
+            if e.team != atk.team and e.is_active_in_match and e.is_alive and skill_in_range(atk, e, aa)
         ]
         if not in_rng:
             return None
@@ -1453,11 +1612,12 @@ class BludrutTeamEnv:
             atk.cooldowns[skill_idx] = skill.cooldown * cd_mult
             atk.gcd_rem = max(0.75, 1.5 * cd_mult)
             if skill.aura_name == "Prepared Strike":
+                # 1.15x multiplier applies directly to the next 2 Auto Attacks (not flat $cpo on other skills)
                 atk.active_auras["Prepared Strike"] = TeamAura(
-                    name="Prepared Strike", duration_rem=5.0, crit_charges=2, effects={"cpo": 0.15}, source_id=atk.ent_id
+                    name="Prepared Strike", duration_rem=5.0, crit_charges=2, effects={}, source_id=atk.ent_id
                 )
             elif skill.aura_name == "Thin Air" and "Thin Air" not in atk.active_auras:
-                # Cannot be refreshed per AQW spec; starts with 1 stack (+5% dodge/haste) and stacks on hit
+                # Starts immediately with +5% dodge & +5% haste on cast (verified in stu), +5% per hit taken
                 atk.active_auras["Thin Air"] = TeamAura(
                     name="Thin Air", duration_rem=30.0, stacks=1, max_stacks=6,
                     effects={"tdo": 0.05, "tha": 0.05}, source_id=atk.ent_id
@@ -1466,7 +1626,7 @@ class BludrutTeamEnv:
 
         # --- FRIENDLY / TEAM HEAL / BUFF / SHIELD ("f") ---
         if skill.tgt == "f":
-            if primary_tgt.team != atk.team or not primary_tgt.is_alive or not skill_in_range(atk, primary_tgt, skill):
+            if primary_tgt.team != atk.team or not primary_tgt.is_active_in_match or not primary_tgt.is_alive or not skill_in_range(atk, primary_tgt, skill):
                 primary_tgt = atk
             atk.mp -= cost
             atk.cooldowns[skill_idx] = skill.cooldown * cd_mult
@@ -1476,7 +1636,7 @@ class BludrutTeamEnv:
             if skill.tgt_max > 1:
                 recipients = [
                     p for p in self.players
-                    if p.team == atk.team and p.is_alive and skill_in_range(atk, p, skill)
+                    if p.team == atk.team and p.is_active_in_match and p.is_alive and skill_in_range(atk, p, skill)
                 ][:skill.tgt_max]
             else:
                 recipients = [primary_tgt]
@@ -1485,13 +1645,13 @@ class BludrutTeamEnv:
                 # Direct Heal (negative damage_mult)
                 if skill.damage_mult < 0.0:
                     if skill.dsrc == "AoE1":
-                        # Battle Healer Healing Word (~1150-1650 burst heal Lv100 Wizard)
-                        heal_amt = max(900.0, atk.profile.spell_power * 1.05) * atk.profile.base_cho
+                        # Battle Healer Healing Word: verified 2320 burst in 30-30 stable packet trace
+                        heal_amt = 2109.1 * atk.profile.base_cho
                     else:
-                        # Defender's Oath (~570 burst heal verified in ct trace)
-                        heal_amt = max(450.0, atk.profile.attack_power * 0.73) * atk.profile.base_cho
-                    if self.rng.random() < atk.crit_rate:
-                        heal_amt *= 1.5
+                        # Defender's Oath: verified 2*wDPS*1.75 = 570.5 base, crit = 2138!
+                        heal_amt = 2.0 * atk.profile.w_dps * abs(skill.damage_mult) * atk.profile.base_cho
+                        if self.rng.random() < atk.crit_rate:
+                            heal_amt *= atk.profile.crit_mult
                     actual_heal = min(rec.max_hp - rec.hp, heal_amt)
                     rec.hp += actual_heal
                     if rec.ent_id == atk.ent_id:
@@ -1510,24 +1670,18 @@ class BludrutTeamEnv:
 
                 # Friendly Aura (Drums of War, Healing Reel HoT, Radiance HoT, Clear Mind)
                 if skill.aura_name and skill.aura_name != "Safeguard":
+                    hot_scale = atk.all_out_mult if skill.aura_name == "Healing Reel" else 1.0
                     rec.active_auras[skill.aura_name] = TeamAura(
                         name=skill.aura_name,
                         duration_rem=skill.aura_dur,
                         effects=dict(skill.aura_effects),
-                        hot_per_2s=skill.hot_per_2s * atk.profile.base_cho,
+                        hot_per_2s=skill.hot_per_2s * atk.profile.base_cho * hot_scale,
                         source_id=atk.ent_id,
                     )
             return
 
-        # --- HOSTILE ATTACK / DEBUFF ("h") ---
-        # Enforce Taunt if active
-        taunt_id = atk.taunt_source_id
-        if taunt_id:
-            taunter = self.player_by_id.get(taunt_id)
-            if taunter and taunter.is_alive and skill_in_range(atk, taunter, skill):
-                primary_tgt = taunter
-
-        if primary_tgt.team == atk.team or not primary_tgt.is_alive or not skill_in_range(atk, primary_tgt, skill):
+        # --- HOSTILE ATTACK / DEBUFF ("h") --- (Taunt has no effect in AQW PvP)
+        if primary_tgt.team == atk.team or not primary_tgt.is_active_in_match or not primary_tgt.is_alive or not skill_in_range(atk, primary_tgt, skill):
             return
 
         # Gather AoE hostile targets (primary first, then nearest secondary enemies in range)
@@ -1535,11 +1689,12 @@ class BludrutTeamEnv:
         if skill.tgt_max > 1:
             extras = [
                 e for e in self.players
-                if e.team != atk.team and e.is_alive and e.ent_id != primary_tgt.ent_id and skill_in_range(atk, e, skill)
+                if e.team != atk.team and e.is_active_in_match and e.is_alive and e.ent_id != primary_tgt.ent_id and skill_in_range(atk, e, skill)
             ]
             extras.sort(key=lambda e: math.hypot(e.x - atk.x, e.y - atk.y))
             hit_targets.extend(extras[: skill.tgt_max - 1])
 
+        mp_before_cast = atk.mp
         atk.mp -= cost
         atk.cooldowns[skill_idx] = skill.cooldown * cd_mult
         if not is_auto:
@@ -1569,15 +1724,18 @@ class BludrutTeamEnv:
         # Damaging hostile skills
         for ti_idx, tgt in enumerate(hit_targets):
             prep = atk.active_auras.get("Prepared Strike")
+            ps_mult = 1.0
             if is_auto and ti_idx == 0 and prep and prep.duration_rem > 0.0 and prep.crit_charges > 0:
                 is_dodge = False
                 is_crit = True
+                ps_mult = 1.15
                 prep.crit_charges -= 1
                 if prep.crit_charges <= 0:
                     del atk.active_auras["Prepared Strike"]
             elif skill.force_hit:
+                # Battle Healer Heartbeat: unavoidable, cannot crit (verified in stable packets)
                 is_dodge = False
-                is_crit = self.rng.random() < atk.crit_rate
+                is_crit = False if skill.dsrc == "cMPm" else (self.rng.random() < atk.crit_rate)
             else:
                 eff_dodge = float(np.clip(tgt.dodge_rate - atk.hit_rate, 0.0, 0.86))
                 is_dodge = self.rng.random() < eff_dodge
@@ -1586,16 +1744,22 @@ class BludrutTeamEnv:
             if is_dodge:
                 continue
 
-            base_dmg = self._compute_base_damage(atk, skill)
-            in_mult = tgt.incoming_dmg_mult * (tgt.profile.base_cmi if skill.typ in ("m", "pm") else 1.0)
+            base_dmg = self._compute_base_damage(atk, skill, mp_before_cast)
+            # Verified: $cmi magical resistance applies ONLY to pure magical typ=="m" (NOT typ=="pm" or "aa")
+            in_mult = tgt.incoming_dmg_mult * (tgt.profile.base_cmi if skill.typ == "m" else 1.0)
             crit_mult = atk.profile.crit_mult if is_crit else 1.0
-            raw_dmg = base_dmg * in_mult * crit_mult * self.rng.uniform(0.95, 1.05)
+            # Stable 30-30 base -> apply 0-60 unstable weapon roll U(0.0, 2.0) when weapon_rng_mode == "unstable"
+            if self.weapon_rng_mode == "stable" or skill.dsrc == "cMPm":
+                rng_roll = 1.0
+            else:
+                rng_roll = self.rng.uniform(0.0, 2.0)
+            raw_dmg = base_dmg * in_mult * crit_mult * ps_mult * rng_roll
 
             dealt = self._apply_damage(atk, tgt, raw_dmg)
 
-            # Dragonlord Lifestealer self-heal (~35% of damage dealt, observed +252..+335)
+            # Dragonlord Lifestealer self-heal: verified ~15% of damage dealt (+247 on 1753, +325 on 2057)
             if skill.dsrc == "HPSteal2" and dealt > 0.0 and atk.is_alive:
-                lifesteal = min(atk.max_hp - atk.hp, dealt * 0.35)
+                lifesteal = min(atk.max_hp - atk.hp, dealt * 0.15)
                 atk.hp += lifesteal
                 atk.step_self_heal_done += lifesteal
 
@@ -1613,7 +1777,7 @@ class BludrutTeamEnv:
                     atk.step_cc_applied += 1
                 elif skill.else_return_mp > 0.0:
                     atk.mp = min(atk.max_mp, atk.mp + skill.else_return_mp)
-            # Target Stun / Taunt / Debuff / Scaling DoT
+            # Target Stun / Debuff / Scaling DoT (Focus applies debuff icon only; Taunt has no PvP effect)
             elif skill.aura_name and tgt.is_alive:
                 if skill.max_stacks > 1 and skill.aura_name in tgt.active_auras:
                     existing = tgt.active_auras[skill.aura_name]
@@ -1624,10 +1788,10 @@ class BludrutTeamEnv:
                         name=skill.aura_name,
                         duration_rem=skill.aura_dur,
                         is_stun=skill.aura_is_stun,
-                        is_taunt=skill.is_taunt,
+                        is_taunt=False,
                         max_stacks=skill.max_stacks,
                         effects=dict(skill.aura_effects),
-                        dot_per_2s=130.0 if skill.is_dot_scaling else 0.0,
+                        dot_per_2s=114.0 if skill.is_dot_scaling else 0.0,
                         dot_scaling=skill.is_dot_scaling,
                         source_id=atk.ent_id,
                     )
@@ -1710,6 +1874,9 @@ class BludrutTeamEnv:
         prev_opp_goal: str,
         prev_opp_hops: int,
         prev_door_dist: float,
+        prev_ally_goal: str,
+        prev_ally_hops: int,
+        prev_ally_door_dist: float,
         me_disp: float,
         died_this_step: bool,
         got_kill: bool,
@@ -1730,19 +1897,32 @@ class BludrutTeamEnv:
             + (me.step_ally_heal_done + 0.6 * me.step_ally_shield_done + 0.5 * me.step_self_heal_done) / norm_hp * 2.0
         )
 
-        # Zone & Regulations
+        # Zone & Non-OP Round Regulations
         r_reg = self._compute_zone_reward(me)
         if me.illegal_sz_entered:
             r_reg -= 10.0
             me.illegal_sz_entered = False
         if me.entered_deadend_cell:
-            if not any(e.is_alive and e.cell == me.entered_deadend_cell for e in self.players if e.team != me.team):
+            if not any(e.is_active_in_match and e.is_alive and e.cell == me.entered_deadend_cell for e in self.players if e.team != me.team):
                 r_reg -= 0.8
             me.entered_deadend_cell = ""
         if me.cell in ("Enter0", "Enter1") and prev_cell not in ("Enter0", "Enter1") and me.hp > 0.75 * me.max_hp:
             r_reg -= 0.8
 
-        # Anti-Idle (only when out of combat range of enemies & healthy & not actively supporting wounded ally)
+        # Official Non-OP Stalling Fine ("didenda") during active round
+        if self.round_active and self.round_stall_timer > 20.0:
+            if me.cell != "Crosslower" or self.round_stall_timer > 30.0:
+                r_reg -= 0.04
+
+        # Regroup Status (2v2 only): front ally waiting at B1/Mid for lagging teammate is NOT penalized!
+        ally = self._active_alive_ally(me)
+        unregrouped = ally is not None and ally.cell != me.cell
+        my_hops_mid = CELL_GRAPH_DIST.get((me.cell, "Crosslower"), 5)
+        ally_hops_mid = CELL_GRAPH_DIST.get((ally.cell, "Crosslower"), 5) if ally is not None else my_hops_mid
+        is_front_waiting = unregrouped and (my_hops_mid <= ally_hops_mid) and (my_hops_mid <= 1)
+        is_lagging_ally = unregrouped and (my_hops_mid > ally_hops_mid)
+
+        # Anti-Idle: when unregrouped, ONLY penalize the lagging ally (front ally at B1/Mid gets r_idle = 0.0!)
         r_idle = 0.0
         nearest_e = self._nearest_alive_enemy(me)
         if nearest_e is not None and not me.is_stunned and not me.is_resting:
@@ -1755,9 +1935,14 @@ class BludrutTeamEnv:
             )
             is_ooc_heal = (not me.in_combat) and (me.hp < 0.80 * me.max_hp)
             holding_mid = (me.cell == "Crosslower") and all(
-                e.cell in ("Enter0", "Enter1") for e in self.players if e.team != me.team and e.is_alive
+                e.cell in ("Enter0", "Enter1") for e in self.players if e.team != me.team and e.is_active_in_match and e.is_alive
             )
-            if (not in_engage) and (not is_ooc_heal) and (not holding_mid) and me_disp < 2.0:
+            if is_lagging_ally:
+                if (not in_engage) and (not is_ooc_heal) and me_disp < 2.0:
+                    r_idle = -0.025
+            elif is_front_waiting:
+                r_idle = 0.0
+            elif (not in_engage) and (not is_ooc_heal) and (not holding_mid) and me_disp < 2.0:
                 r_idle = -0.015
 
         # Anti-Wall-Push / Wall-Scraping / Solid-Corner-Push (objektif: nol batas strategi, hanya hukum dorong tembok/sudut)
@@ -1774,9 +1959,23 @@ class BludrutTeamEnv:
         if doors_active and nearest_e is not None and not me.is_stunned and not me.is_resting:
             is_ooc_heal = (not me.in_combat) and (me.hp < 0.80 * me.max_hp)
             holding_mid = (me.cell == "Crosslower") and all(
-                e.cell in ("Enter0", "Enter1") for e in self.players if e.team != me.team and e.is_alive
+                e.cell in ("Enter0", "Enter1") for e in self.players if e.team != me.team and e.is_active_in_match and e.is_alive
             )
-            if (not is_ooc_heal) and (not holding_mid):
+            if is_lagging_ally and not is_ooc_heal:
+                # Lagging ally gets regroup door progress toward front ally's cell
+                if me.cell != prev_cell and prev_ally_hops > 0:
+                    new_a_hops = CELL_GRAPH_DIST.get((me.cell, prev_ally_goal), 9)
+                    if new_a_hops < prev_ally_hops:
+                        r_nav += 0.45
+                    elif new_a_hops > prev_ally_hops:
+                        r_nav -= 0.45
+                elif me.cell == prev_cell and me.cell != prev_ally_goal and prev_ally_door_dist > 0.0:
+                    cur_a_door = self._best_door_to_goal(me, prev_ally_goal)
+                    if cur_a_door is not None:
+                        adx, ady = self._door_rel_vec(me, cur_a_door)
+                        cur_a_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
+                        r_nav += 0.0025 * float(np.clip(prev_ally_door_dist - cur_a_dist, -60.0, 60.0))
+            elif (not is_front_waiting) and (not is_ooc_heal) and (not holding_mid):
                 if me.cell != prev_cell and prev_opp_hops > 0:
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
                     if new_hops < prev_opp_hops:

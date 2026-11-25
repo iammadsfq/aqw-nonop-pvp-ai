@@ -625,7 +625,7 @@ export default async function main(): Promise<void> {
       }
 
       const enemyInSameRoom = Boolean(tracker.getSameCellOpponent());
-      const { ready: skillsReady } = getSkillsReadySnapshot(now, enemyInSameRoom, tracker);
+      const { ready: skillsReady, cdFracs: skillsCdFracs } = getSkillsReadySnapshot(now, enemyInSameRoom, tracker);
 
       if (now - lastClassCheckTs >= 3000) {
         lastClassCheckTs = now;
@@ -641,7 +641,8 @@ export default async function main(): Promise<void> {
         skillsReady,
         inCombat,
         oocTimer,
-        0.0
+        0.0,
+        skillsCdFracs
       );
 
       executeDecision2v2(decision, tracker.getSelf().isStunned, tracker, isRangedClass, enemyInSameRoom);

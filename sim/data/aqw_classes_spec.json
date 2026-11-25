@@ -255,26 +255,27 @@
     "Battle Bard": {
       "className": "Battle Bard",
       "level": 100,
-      "enhancementNote": "Full Wizard + PvP Amulet +5000 (verified sAct + stu + PvP ct 2026-11-23)",
+      "enhancementNote": "Full Luck + Wizard Class Armor + PvP Amulet +5000 (verified 30-30 stable weapon sAct + stu + PvP ct 2026-11-25)",
       "maxHealth": 8840,
       "maxMana": 100,
       "walkSpeed": 8,
-      "wDPS": 97,
+      "wDPS": 107,
       "computedStats": {
-        "haste": 0.4718,
-        "strength": 61,
-        "wisdom": 240,
-        "dexterity": 76,
+        "haste": 0.3709,
+        "strength": 108,
+        "wisdom": 184,
+        "dexterity": 123,
         "endurance": 1368,
-        "intellect": 538,
-        "luck": 238,
-        "attackPower": 122,
-        "spellPower": 1243,
-        "criticalChance": 0.3123,
-        "criticalMultiplier": 3.0111,
-        "evasionChance": 0.1906,
-        "magicalOut": 1.6832,
-        "magicalIn": 0.3168
+        "intellect": 351,
+        "luck": 378,
+        "attackPower": 216,
+        "spellPower": 967,
+        "criticalChance": 0.3195,
+        "criticalMultiplier": 3.9,
+        "evasionChance": 0.205,
+        "hitChance": 0.0947,
+        "magicalOut": 1.4457,
+        "magicalIn": 0.5543
       },
       "passives": [
         {
@@ -370,7 +371,7 @@
           "cd": 12000,
           "aura": "Healing Reel",
           "dur": 10,
-          "hotPer2sBase": 675,
+          "hotPer2sBase": 504,
           "effects": {
             "cmc": -0.3
           }

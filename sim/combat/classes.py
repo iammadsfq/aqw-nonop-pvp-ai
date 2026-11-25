@@ -85,8 +85,8 @@ def validate_team_comp(classes: Sequence[str], team_size: int) -> List[str]:
         raise ValueError(f"Expected {team_size} classes for team, got {len(resolved)}: {resolved}")
     if len(set(resolved)) != len(resolved):
         raise ValueError(f"Duplicate class in same team is forbidden in Non-OP PvP: {resolved}")
-    if team_size == 2 and "Battle Healer" in resolved:
-        raise ValueError(f"Battle Healer is not allowed in 2v2 Non-OP PvP (3v3+ only): {resolved}")
+    if team_size in (1, 2) and "Battle Healer" in resolved:
+        raise ValueError(f"Battle Healer is not allowed in 1v1/2v2 Non-OP PvP (3v3+ only): {resolved}")
     return resolved
 
 
@@ -214,7 +214,7 @@ def load_class_profiles() -> Dict[str, ClassProfile]:
                     aura_effects = {"cai": -0.50}
             elif name == "Battle Healer":
                 if ref == "a2":
-                    hot_per_2s = 480.0  # Radiance HoT (verified Lv100 Full Wizard)
+                    hot_per_2s = 175.5  # Radiance HoT * 1.1 cho = 193/2s (verified 30-30 stable packets)
                 elif ref == "a3":
                     aura_name, aura_dur = "Inhibition", 8.0
                     aura_effects = {"cao": -0.30}

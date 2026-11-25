@@ -19,22 +19,26 @@ KERNEL_SLUG="iammadsfq/aqw-pvp-training"
 STAGE_DIR="sim/.kaggle_stage_2v2"
 
 STAGE=1
-UPDATES=600
-ENVS=16
+UPDATES=800
+ENVS=24
 ROLLOUT_STEPS=128
 CHUNK_LEN=16
+EMBED_DIM=96
+HIDDEN_DIM=192
+PROB_1V1="0.30"
 KILLS=3
 LR="3e-4"
 GAMMA="0.995"
-ENT_COEF="0.020"
+ENT_COEF="0.018"
 SELFPLAY_PROB="0.35"
-SELFPLAY_WARMUP=100
-EVAL_INTERVAL=30
-EVAL_EPS=6
+SELFPLAY_WARMUP=120
+EVAL_INTERVAL=40
+EVAL_EPS=4
 SEED=42
-OUTPUT_NAME="mappo_2v2_stage1_v1"
+OUTPUT_NAME="mappo_v3_stage1"
 WARMSTART_FILE=""
 RESET_DOOR_WEIGHTS=0
+ENABLE_GPU="true"
 RUN_LOCAL=0
 PUSH_ONLY=0
 
@@ -45,6 +49,9 @@ while [[ $# -gt 0 ]]; do
     --envs) ENVS="$2"; shift 2 ;;
     --rollout-steps) ROLLOUT_STEPS="$2"; shift 2 ;;
     --chunk-len) CHUNK_LEN="$2"; shift 2 ;;
+    --embed-dim) EMBED_DIM="$2"; shift 2 ;;
+    --hidden-dim) HIDDEN_DIM="$2"; shift 2 ;;
+    --prob-1v1) PROB_1V1="$2"; shift 2 ;;
     --kills) KILLS="$2"; shift 2 ;;
     --lr) LR="$2"; shift 2 ;;
     --gamma) GAMMA="$2"; shift 2 ;;
@@ -57,6 +64,7 @@ while [[ $# -gt 0 ]]; do
     --out-name) OUTPUT_NAME="$2"; shift 2 ;;
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
     --reset-door-weights) RESET_DOOR_WEIGHTS=1; shift 1 ;;
+    --cpu-kaggle) ENABLE_GPU="false"; shift 1 ;;
     --local) RUN_LOCAL=1; shift 1 ;;
     --push-only) PUSH_ONLY=1; shift 1 ;;
     *) echo "Unknown arg: $1"; exit 1 ;;
@@ -98,6 +106,9 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --num-envs "$ENVS" \
     --rollout-steps "$ROLLOUT_STEPS" \
     --chunk-len "$CHUNK_LEN" \
+    --embed-dim "$EMBED_DIM" \
+    --hidden-dim "$HIDDEN_DIM" \
+    --prob-1v1 "$PROB_1V1" \
     --num-updates "$UPDATES" \
     --target-kills "$KILLS" \
     --lr "$LR" \
@@ -128,7 +139,7 @@ cat > "$STAGE_DIR/kernel-metadata.json" << EOF
   "language": "python",
   "kernel_type": "script",
   "is_private": "true",
-  "enable_gpu": "false",
+  "enable_gpu": "$ENABLE_GPU",
   "enable_tpu": "false",
   "enable_internet": "true",
   "dataset_sources": [],
@@ -142,7 +153,8 @@ EOF
   "$STAGE_DIR/train_mappo_2v2_bundle.py" \
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
   "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
-  "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" << 'PYEOF'
+  "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
+  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" << 'PYEOF'
 import base64
 import io
 import pathlib
@@ -152,7 +164,8 @@ import torch
 
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
-    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors
+    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
+    embed_dim, hidden_dim, prob_1v1
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -251,6 +264,9 @@ if __name__ == "__main__":
         "--num-envs", "{envs}",
         "--rollout-steps", "{rollout}",
         "--chunk-len", "{chunk_len}",
+        "--embed-dim", "{embed_dim}",
+        "--hidden-dim", "{hidden_dim}",
+        "--prob-1v1", "{prob_1v1}",
         "--num-updates", "{updates}",
         "--target-kills", "{kills}",
         "--lr", "{lr}",
