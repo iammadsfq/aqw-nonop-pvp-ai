@@ -130,18 +130,26 @@ function doorRelVec(
         let obsXMin = -1;
         let obsXMax = -1;
         if (cell === "Morale0C" || cell === "Morale1C") {
-          obsXMin = 385.0;
-          obsXMax = 590.0;
+          obsXMin = 350.0;
+          obsXMax = 625.0;
         } else if (cell === "Crosslower") {
-          obsXMin = 415.0;
-          obsXMax = 560.0;
+          obsXMin = 380.0;
+          obsXMax = 595.0;
         }
-        if (obsXMin >= 0 && ((myX > obsXMin && doorX < obsXMin) || (myX < obsXMax && doorX > obsXMax))) {
-          doorY = 370.0;
+        if (obsXMin >= 0) {
+          if (myX >= obsXMin && myX <= obsXMax && myY < 335.0) {
+            doorX = Math.min(930.0, Math.max(35.0, myX + (doorX > myX ? 140.0 : -140.0)));
+            doorY = 395.0;
+          } else if ((myX > obsXMin && doorX < obsXMin) || (myX < obsXMax && doorX > obsXMax)) {
+            doorY = 390.0;
+          }
+        }
+        if (Math.abs(doorX - myX) > 220.0) {
+          doorY = Math.max(doorY, 355.0);
         }
       }
       if (doorY < 330.0 && segHitsSolid(cell, myX, myY, doorX, doorY)) {
-        doorY = 355.0;
+        doorY = 360.0;
       }
     }
   }

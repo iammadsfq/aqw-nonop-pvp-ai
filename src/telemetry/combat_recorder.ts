@@ -34,18 +34,49 @@ interface TelemetryRecord {
     payload: unknown;
 }
 
+let cachedMetaTs = 0;
+let cachedClassName: string | null = null;
+let cachedMapName = "";
+let cachedCellName = "";
+let cachedUsername = "";
+let cachedEntId = 0;
+
+function refreshTelemetryMeta(force = false): void {
+    const now = Date.now();
+    if (!force && now - cachedMetaTs < 500 && cachedMapName && cachedCellName) return;
+    cachedMetaTs = now;
+    try {
+        const cls = bot.player.currentClass;
+        if (cls) cachedClassName = cls;
+        cachedMapName = bot.map.name || cachedMapName;
+        cachedCellName = bot.player.cell || cachedCellName;
+        if (!cachedUsername && bot.player.loggedIn) {
+            cachedUsername = (bot.player.username || "").toLowerCase();
+        }
+        if (!cachedEntId) {
+            const uid = bot.flash.get<number>("world.myAvatar.uid");
+            if (typeof uid === "number" && uid > 0) cachedEntId = uid;
+        }
+    } catch (_) {}
+}
+
 function getStamina(): number {
     const rawSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP");
     return typeof rawSp === "number" && !Number.isNaN(rawSp) ? rawSp : 100;
 }
 
-function writeTelemetry(type: TelemetryRecord["type"], payload: unknown): void {
+function writeTelemetry(type: TelemetryRecord["type"], payload: unknown, useCachedMeta = false): void {
+    if (useCachedMeta) {
+        refreshTelemetryMeta(false);
+    } else {
+        refreshTelemetryMeta(true);
+    }
     const record: TelemetryRecord = {
         ts: Date.now(),
         type,
-        className: bot.player.currentClass,
-        map: bot.map.name,
-        cell: bot.player.cell,
+        className: cachedClassName,
+        map: cachedMapName,
+        cell: cachedCellName,
         payload,
     };
     bot.army.appendLog(TELEMETRY_LOG_NAME, JSON.stringify(record));
@@ -111,27 +142,67 @@ export function recordMapSnapshot(): void {
     );
 }
 
+export interface TelemetryListenerOptions {
+    /** Jika true, hanya catat paket `ct` yang melibatkan pemain ini sendiri (cegah 4x duplikasi I/O pada 2v2!). */
+    onlySelf?: boolean;
+    /** Jika false, lewati bacaan berat bot.self.snapshots/bot.target.snapshots di setiap gar. */
+    includeSnapshots?: boolean;
+    /** Callback opsional untuk status PvP inCombat yang akurat (karena bot.player.inCombat selalu false di PvP). */
+    getInCombat?: () => boolean;
+}
+
+function ctInvolvesSelf(dataObj: any): boolean {
+    if (!cachedUsername && !cachedEntId) return true;
+    const pTag = cachedEntId > 0 ? `p:${cachedEntId}` : "";
+    if (dataObj.p && typeof dataObj.p === "object") {
+        for (const k of Object.keys(dataObj.p)) {
+            if (cachedUsername && k.toLowerCase() === cachedUsername) return true;
+        }
+    }
+    if (Array.isArray(dataObj.sarsa)) {
+        for (const s of dataObj.sarsa) {
+            if (pTag && s?.cInf === pTag) return true;
+            if (Array.isArray(s?.a) && pTag && s.a.some((h: any) => h?.tInf === pTag)) return true;
+        }
+    }
+    if (Array.isArray(dataObj.a)) {
+        for (const a of dataObj.a) {
+            if (pTag && (a?.tInf === pTag || a?.cInf === pTag)) return true;
+        }
+    }
+    return false;
+}
+
 /**
  * Hooks into incoming SmartFox extension packets and outgoing client packets
  * to capture live server combat traces, skill activations, and player movements.
  */
-export function attachCombatTelemetryListeners(): () => void {
+export function attachCombatTelemetryListeners(options: TelemetryListenerOptions = {}): () => void {
+    const onlySelf = options.onlySelf ?? false;
+    const includeSnapshots = options.includeSnapshots ?? true;
+    const getInCombat = options.getInCombat;
+    refreshTelemetryMeta(true);
+
     const unsubscribeExt = bot.events.on("extensionPacket", (packet: any) => {
         try {
             const dataObj = packet?.params?.dataObj ?? packet;
             if (!dataObj || typeof dataObj !== "object") return;
 
             const cmd = dataObj.cmd as string | undefined;
+            if (cmd === "uotls" && dataObj.o?.strFrame && cachedUsername) {
+                const unm = String(dataObj.unm || dataObj.o.uoName || "").toLowerCase();
+                if (unm === cachedUsername) cachedCellName = String(dataObj.o.strFrame);
+            }
             if (
                 cmd === "ct" ||
                 cmd === "sAct" ||
-                cmd === "uotls" ||
                 cmd === "pvpScore" ||
                 cmd === "PVPS" ||
                 dataObj.sarsa !== undefined ||
                 dataObj.a !== undefined
             ) {
-                writeTelemetry("combat_trace", dataObj);
+                if (onlySelf && !ctInvolvesSelf(dataObj)) return;
+                writeTelemetry("combat_trace", dataObj, true);
             }
         } catch (err) {
             bot.log(`[Telemetry] Packet parse error: ${String(err)}`);
@@ -144,16 +215,19 @@ export function attachCombatTelemetryListeners(): () => void {
             rawPacket.includes("%restRequest%") ||
             rawPacket.includes("%aggroMon%")
         ) {
-            writeTelemetry("player_sent_action", {
+            const payload: Record<string, unknown> = {
                 packet: rawPacket,
                 selfHp: bot.player.health,
                 selfMp: bot.player.mana,
                 selfSp: getStamina(),
                 selfX: bot.player.x,
                 selfY: bot.player.y,
-                selfAuras: bot.self.snapshots,
-                targetAuras: bot.target.snapshots,
-            });
+            };
+            if (includeSnapshots) {
+                payload.selfAuras = bot.self.snapshots;
+                payload.targetAuras = bot.target.snapshots;
+            }
+            writeTelemetry("player_sent_action", payload, true);
         } else if (rawPacket.includes("%mv%")) {
             const parts = rawPacket.split("%").filter((s) => s.length > 0);
             const mvIdx = parts.indexOf("mv");
@@ -169,12 +243,12 @@ export function attachCombatTelemetryListeners(): () => void {
                 speed,
                 isSprint: speed !== null && speed > 8,
                 selfSp: getStamina(),
-                inCombat: bot.player.inCombat,
-            });
+                inCombat: getInCombat ? getInCombat() : bot.player.inCombat,
+            }, true);
         }
     });
 
-    bot.log("[Telemetry] Live Pro-Match Telemetry hooks active! Recording to ~/.local/share/Turu/army/aqw_combat_telemetry.log");
+    bot.log(`[Telemetry] Live Pro-Match Telemetry hooks active (${onlySelf ? "lightweight/self-only" : "full"})! Recording to ~/.local/share/Turu/army/aqw_combat_telemetry.log`);
     return () => {
         try { unsubscribeExt(); } catch (_) {}
         try { unsubscribeSent(); } catch (_) {}

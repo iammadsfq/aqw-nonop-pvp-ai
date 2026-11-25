@@ -89,6 +89,8 @@ export class EntityTracker {
   private serverSp: number = 100;
   private lastServerSpTs: number = Date.now();
   private lastLocalSprintTs: number = 0;
+  // Server-authoritative PvP in-combat tracking (bot.player.inCombat is always false in AQW PvP!)
+  private lastCombatTs: number = 0;
   private selfLocalStats: CanonicalStats = {
     inDmgMult: 1.0,
     outDmgMult: 1.0,
@@ -123,7 +125,11 @@ export class EntityTracker {
         const dataObj = params?.dataObj ?? pkt;
         if (!dataObj || typeof dataObj !== "object") return;
 
-        this.syncPlayerIdentity();
+        // JANGAN panggil bot.map.playerNames / getPlayer di dalam extensionPacket (memicu IPC storm saat 4-player combat!).
+        // Identity & entIdToName sudah disinkronkan di tick() (10Hz), moveToArea, initUserData(s), dan uotls.
+        if (!this.myUsername && bot.player?.loggedIn) {
+          this.myUsername = bot.player.username.toLowerCase();
+        }
 
         const cmd = dataObj.cmd as string | undefined;
         if (!cmd) return;
@@ -194,6 +200,7 @@ export class EntityTracker {
     this.serverSp = 100;
     this.lastServerSpTs = Date.now();
     this.lastLocalSprintTs = 0;
+    this.lastCombatTs = 0;
 
     if (typeof dataObj.pvpTeam === "number") {
       this.myPvpTeam = dataObj.pvpTeam;
@@ -314,9 +321,13 @@ export class EntityTracker {
           ent.maxHp = vObj.intHPMax;
         }
         if (typeof vObj.intHP === "number") {
+          const prevHp = ent.currentHp;
           ent.currentHp = Math.max(0, vObj.intHP);
           ent.hp_norm = ent.maxHp > 0 ? Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp)) : 0.0;
           ent.alive = ent.currentHp > 0;
+          if (uName.toLowerCase() === this.myUsername && ent.currentHp < prevHp) {
+            this.lastCombatTs = Date.now();
+          }
         }
         if (typeof vObj.intState === "number") {
           ent.alive = vObj.intState !== 0;
@@ -348,7 +359,7 @@ export class EntityTracker {
       }
     }
 
-    // 2. Action reset via SARSA
+    // 2. Action reset via SARSA + deteksi PvP combat state (deal/take hit)
     const sarsa = Array.isArray(dataObj.sarsa) ? dataObj.sarsa : [];
     for (const s of sarsa) {
       const caster = this.resolveTargetName(String(s.cInf ?? ""));
@@ -356,6 +367,19 @@ export class EntityTracker {
         const ent = this.getOrCreateEntity(caster);
         ent.timeSinceLastAction = 0.0;
         ent.lastSeenTs = Date.now();
+      }
+      const hits = Array.isArray(s.a) ? s.a : [];
+      for (const h of hits) {
+        const tgt = this.resolveTargetName(String(h?.tInf ?? ""));
+        if (
+          this.myUsername &&
+          caster &&
+          tgt &&
+          caster !== tgt &&
+          (caster === this.myUsername || tgt === this.myUsername)
+        ) {
+          this.lastCombatTs = Date.now();
+        }
       }
     }
 
@@ -692,11 +716,16 @@ export class EntityTracker {
           ent.alive = p.state !== 0 && ent.currentHp > 0;
         }
         if (ent.pvpTeam === -1) {
-          const uoTeam = bot.flash?.get<number>(`world.uoTree.${uName}.pvpTeam`);
+          const uoTeam =
+            bot.flash?.get<number>(`world.uoTree.${uName}.pvpTeam`) ??
+            (ent.entId > 0 ? bot.flash?.get<number>(`world.avatars.${ent.entId}.objData.pvpTeam`) : undefined);
           if (typeof uoTeam === "number" && (uoTeam === 0 || uoTeam === 1)) {
             this.setEntityPvpTeam(ent, uoTeam);
-          } else if (this.myPvpTeam !== -1) {
-            this.setEntityPvpTeam(ent, 1 - this.myPvpTeam);
+          } else {
+            // Hanya infer dari safezone/side-specific cell; JANGAN blindly cap 1-myPvpTeam di neutral cell (bisa salah cap ally jadi musuh!)
+            const ec = (ent.cell || "").toLowerCase();
+            if (ec === "enter0") this.setEntityPvpTeam(ent, 0);
+            else if (ec === "enter1") this.setEntityPvpTeam(ent, 1);
           }
         }
       }
@@ -717,13 +746,15 @@ export class EntityTracker {
         ent.hp_norm = Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp));
         ent.mp_norm = Math.min(1.0, Math.max(0.0, bot.player.mana / 100.0));
 
-        const safeSp = this.getSafeSelfSp(Boolean(bot.player.inCombat));
+        const inCombat = this.getInCombat();
+        const safeSp = this.getSafeSelfSp(inCombat);
         ent.sp_norm = Math.min(1.0, Math.max(0.0, safeSp / 100.0));
         ent.alive = bot.player.alive;
         if (!ent.alive) {
           this.serverSp = 100;
           this.lastServerSpTs = Date.now();
           this.lastLocalSprintTs = 0;
+          this.lastCombatTs = 0;
         }
         ent.isAlly = true;
         ent.lastSeenTs = Date.now();
@@ -756,6 +787,23 @@ export class EntityTracker {
     this.serverSp = Math.max(0, this.serverSp - 50);
     this.lastLocalSprintTs = Date.now();
     this.lastServerSpTs = Date.now();
+  }
+
+  /**
+   * Status PvP in-combat akurat dari paket `ct` server (10 detik setelah deal/take damage),
+   * karena `bot.player.inCombat` di Turu selalu `false` pada PvP player-vs-player.
+   */
+  public getInCombat(): boolean {
+    if (this.lastCombatTs > 0 && Date.now() - this.lastCombatTs < 10000) {
+      return true;
+    }
+    return Boolean(bot.player?.inCombat);
+  }
+
+  public getTimeSinceCombatSec(): number {
+    if (this.getInCombat()) return 0.0;
+    if (this.lastCombatTs <= 0) return 12.0;
+    return Math.min(12.0, Math.max(0.0, (Date.now() - this.lastCombatTs) / 1000.0));
   }
 
   /**

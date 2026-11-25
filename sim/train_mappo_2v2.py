@@ -70,7 +70,7 @@ DIR_DX = [math.cos(2.0 * math.pi * k / NUM_MOVE_DIRS) for k in range(NUM_MOVE_DI
 DIR_DY = [math.sin(2.0 * math.pi * k / NUM_MOVE_DIRS) for k in range(NUM_MOVE_DIRS)]
 
 NUM_MOVE_DISTS = 4
-MOVE_DIST_PX = [45.0, 120.0, 250.0, 450.0]
+MOVE_DIST_PX = [90.0, 180.0, 320.0, 480.0]
 MOVE_DIST_SCALE = [d / MAX_DISP_PX for d in MOVE_DIST_PX]
 
 
@@ -517,6 +517,8 @@ def evaluate_policy_2v2(
     total_cc_events = 0
     door_aligns: List[float] = []
     wall_stucks = 0
+    wall_scrapes = 0
+    bad_doors = 0
     per_arch_wr: Dict[str, float] = {}
 
     for ai, arch in enumerate(archetypes):
@@ -573,9 +575,17 @@ def evaluate_policy_2v2(
                     if (
                         env.players[s].cell == prev_cells[s]
                         and env.players[s].attempted_move
-                        and math.hypot(env.players[s].x - prev_xy[s][0], env.players[s].y - prev_xy[s][1]) < 2.0
+                        and (
+                            math.hypot(env.players[s].x - prev_xy[s][0], env.players[s].y - prev_xy[s][1]) < 2.0
+                            or env.players[s].hit_solid_wall
+                        )
                     ):
                         wall_stucks += 1
+                    elif env.players[s].cell == prev_cells[s] and env.players[s].scraped_boundary:
+                        wall_scrapes += 1
+                    if env.players[s].cell != prev_cells[s] and env.players[s].cell in ("Captain0", "Captain1", "Crossupper"):
+                        if not any(e.is_alive and e.cell == env.players[s].cell for e in env.players if e.team != env.players[s].team):
+                            bad_doors += 1
             total += 1
             total_bk += info["blue_kills"]
             total_rk += info["red_kills"]
@@ -594,6 +604,8 @@ def evaluate_policy_2v2(
         "cc_per_ep": total_cc_events / max(1, total),
         "door_align": (sum(door_aligns) / len(door_aligns)) if door_aligns else 1.0,
         "wall_stuck_per_ep": wall_stucks / max(1, total),
+        "wall_scrape_per_ep": wall_scrapes / max(1, total),
+        "bad_door_per_ep": bad_doors / max(1, total),
         **{f"wr_{k}": v for k, v in per_arch_wr.items()},
     }
 
@@ -979,12 +991,18 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             doors_active = not (args.arena_colosseum and not args.colosseum_doors)
             score = 0.6 * ev["mean_wr"] + 0.4 * ev["min_wr"]
             if doors_active:
-                score += 0.35 * max(-1.0, min(1.0, ev["door_align"]))
+                score += (
+                    0.35 * max(-1.0, min(1.0, ev["door_align"]))
+                    - 0.0012 * min(150.0, ev["wall_stuck_per_ep"])
+                    - 0.0008 * min(150.0, ev.get("wall_scrape_per_ep", 0.0))
+                    - 0.015 * min(15.0, ev.get("bad_door_per_ep", 0.0))
+                )
             print(
                 f"  [EVAL U{upd}] MeanWR={ev['mean_wr']*100:.1f}% MinWR={ev['min_wr']*100:.1f}% "
                 f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% KP={ev['wr_KiteAndPoke']*100:.0f}%) | "
                 f"K/D={ev['blue_kills']:.1f}/{ev['red_kills']:.1f} | "
-                f"DoorAlign={ev['door_align']:+.2f} WallStuck={ev['wall_stuck_per_ep']:.1f}/ep | "
+                f"DoorAlign={ev['door_align']:+.2f} WallStuck={ev['wall_stuck_per_ep']:.1f}/ep "
+                f"Scrape={ev.get('wall_scrape_per_ep', 0.0):.1f}/ep BadDoor={ev.get('bad_door_per_ep', 0.0):.1f}/ep | "
                 f"AllySup={ev['ally_support_per_ep']:.1f}/ep CC={ev['cc_per_ep']:.1f}/ep",
                 flush=True,
             )

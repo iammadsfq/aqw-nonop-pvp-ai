@@ -20,7 +20,7 @@ import {
 import type { AtomicCombatAction, AtomicMovementType, CombatDecision } from "../state/types";
 
 const NUM_MOVE_DIRS = 16;
-const MOVE_DIST_PX = [45.0, 120.0, 250.0, 450.0];
+const MOVE_DIST_PX = [90.0, 180.0, 320.0, 480.0];
 const DIR_DX = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.cos((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
 const DIR_DY = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.sin((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
 
@@ -97,9 +97,11 @@ interface DecodedWeights {
 
 let cachedWeights: DecodedWeights | null = null;
 let hiddenState: Float32Array<any> = new Float32Array(TEAM_HIDDEN_DIM);
+let lastHostileTargetName: string | undefined = undefined;
 
 export function resetTeamPolicyState(): void {
   hiddenState.fill(0.0);
+  lastHostileTargetName = undefined;
 }
 
 export function loadTeamWeights(): DecodedWeights {
@@ -371,7 +373,36 @@ export function inferTeam2v2Decision(
     tLogits[ti] = dot * scale;
   }
   const targetIdx = argmaxOrSample(tLogits, temperature);
-  const chosenTarget = targets[targetIdx] ?? tracker.getPrimaryOpponent();
+  const rawChosenTarget = targets[targetIdx] ?? null;
+
+  // Pertahankan target hostile terakhir di ruangan yang sama agar AA tidak pernah terputus saat NONE / self-buff!
+  const myCellLower = (self.cell || "").toLowerCase();
+  const sameCellEnemies = slots.filter(
+    (e): e is TrackedEntity => Boolean(e && !e.isAlly && e.alive && (e.cell || "").toLowerCase() === myCellLower)
+  );
+  let stickyHostile: TrackedEntity | null = null;
+  if (lastHostileTargetName) {
+    stickyHostile = sameCellEnemies.find((e) => e.username.toLowerCase() === lastHostileTargetName) ?? null;
+  }
+  if (!stickyHostile && sameCellEnemies.length > 0) {
+    stickyHostile = sameCellEnemies.reduce((best, cur) =>
+      Math.hypot(cur.x - self.x, cur.y - self.y) < Math.hypot(best.x - self.x, best.y - self.y) ? cur : best
+    );
+  }
+
+  let effectiveTargetName: string | undefined = stickyHostile ? stickyHostile.username : undefined;
+  if (chosenCombat !== "NONE") {
+    const chosenRule = rules[combatIdx - 1]!;
+    if (chosenRule.tgt === "h" && rawChosenTarget && !rawChosenTarget.isAlly) {
+      lastHostileTargetName = rawChosenTarget.username.toLowerCase();
+      effectiveTargetName = rawChosenTarget.username;
+    } else if (chosenRule.tgt === "f" && rawChosenTarget && rawChosenTarget.isAlly && rawChosenTarget.username !== self.username) {
+      // Friendly heal/shield yang secara eksplisit menarget rekan setim (bukan diri sendiri)
+      effectiveTargetName = rawChosenTarget.username;
+    }
+    // Untuk tgt === "s" (self-buff seperti Prepared Strike / Thin Air) atau friendly ke diri sendiri,
+    // biarkan effectiveTargetName tetap stickyHostile agar Auto Attack terhadap musuh TIDAK terputus!
+  }
 
   // 6. Movement Heads (STAND/WALK/SPRINT + 16-dir + 4-dist)
   const mLogits = linearFlat(headIn, get("move_head.weight").data, get("move_head.weight").shape, get("move_head.bias").data);
@@ -410,7 +441,7 @@ export function inferTeam2v2Decision(
   return {
     combatAction: chosenCombat,
     movement: { type: chosenMove, targetX, targetY, targetCell, targetPad },
-    targetName: chosenTarget ? chosenTarget.username : undefined,
-    reason: `[MAPPO 2v2] ${chosenCombat}${chosenTarget ? `->${chosenTarget.username}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
+    targetName: effectiveTargetName,
+    reason: `[MAPPO 2v2] ${chosenCombat}${effectiveTargetName ? `->${effectiveTargetName}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
   };
 }

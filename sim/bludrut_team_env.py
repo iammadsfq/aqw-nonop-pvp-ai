@@ -223,6 +223,8 @@ class TeamEntity:
     illegal_sz_entered: bool = False
     entered_deadend_cell: str = ""
     attempted_move: bool = False
+    hit_solid_wall: bool = False
+    scraped_boundary: bool = False
     used_sprint: bool = False
     sprint_rem: float = 0.0
     respawn_timer: float = 0.0
@@ -363,6 +365,8 @@ class TeamEntity:
         self.illegal_sz_entered = False
         self.entered_deadend_cell = ""
         self.attempted_move = False
+        self.hit_solid_wall = False
+        self.scraped_boundary = False
         self.used_sprint = False
         self.sprint_rem = 0.0
         self.is_resting = False
@@ -697,15 +701,22 @@ class BludrutTeamEnv:
                 if door.target_cell not in ("Captain0", "Captain1", "Crossupper"):
                     obs_band = None
                     if me.cell in ("Morale0C", "Morale1C"):
-                        obs_band = (385.0, 590.0)
+                        obs_band = (350.0, 625.0)
                     elif me.cell == "Crosslower":
-                        obs_band = (415.0, 560.0)
+                        obs_band = (380.0, 595.0)
                     if obs_band is not None:
                         ox_min, ox_max = obs_band
-                        if (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
-                            door_y = 370.0
+                        if ox_min <= me.x <= ox_max and me.y < 335.0:
+                            # Tepat di bawah pintu tengah (mis. baru spawn dari Crossupper di y=308): tarik miring-turun menjauh dulu
+                            door_x = float(np.clip(me.x + (140.0 if door_x > me.x else -140.0), FLOOR_X_MIN, FLOOR_X_MAX))
+                            door_y = 395.0
+                        elif (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
+                            door_y = 390.0
+                    # Jalur lantai tengah alami saat masih jauh secara horizontal (>220px), agar tidak merayap di y=255
+                    if abs(door_x - me.x) > 220.0:
+                        door_y = max(door_y, 355.0)
                 if door_y < 330.0 and seg_hits_solid(me.cell, me.x, me.y, door_x, door_y):
-                    door_y = 355.0
+                    door_y = 360.0
         dx = float(np.clip((door_x - me.x) / FLOOR_WIDTH, -1.0, 1.0))
         dy = float(np.clip((door_y - me.y) / FLOOR_HEIGHT, -1.0, 1.0))
         return dx, dy
@@ -1183,6 +1194,8 @@ class BludrutTeamEnv:
     def _process_movement(self, ent: TeamEntity, act: TeamActionSpec) -> None:
         ent.used_sprint = False
         ent.attempted_move = False
+        ent.hit_solid_wall = False
+        ent.scraped_boundary = False
         sz_cell = "Enter0" if ent.team == 0 else "Enter1"
 
         if ent.cell == sz_cell and ent.is_alive and ent.hp < ent.max_hp:
@@ -1213,6 +1226,18 @@ class BludrutTeamEnv:
                 ent.dest_x, ent.dest_y = ent.x, ent.y
                 return
             ent.attempted_move = True
+            # Deteksi wall-scraping objektif: sudah nempel batas lantai tapi vektor tetap mendorong menembus tembok
+            act_norm = math.hypot(act.target_dx, act.target_dy)
+            if act_norm > 1e-4:
+                ux = act.target_dx / act_norm
+                uy = act.target_dy / act_norm
+                if (
+                    (ent.y <= FLOOR_Y_MIN + 4.0 and uy < -0.15)
+                    or (ent.y >= FLOOR_Y_MAX - 4.0 and uy > 0.15)
+                    or (ent.x <= FLOOR_X_MIN + 4.0 and ux < -0.15)
+                    or (ent.x >= FLOOR_X_MAX - 4.0 and ux > 0.15)
+                ):
+                    ent.scraped_boundary = True
             target_x = float(np.clip(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX))
             target_y = float(np.clip(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX))
             if math.hypot(target_x - ent.x, target_y - ent.y) < 1e-4:
@@ -1253,6 +1278,7 @@ class BludrutTeamEnv:
         # SWF asset_23 isSolid corner blocks
         if not point_in_solid(ent.cell, ent.x, ent.y):
             if seg_hits_solid(ent.cell, ent.x, ent.y, next_x, next_y):
+                ent.hit_solid_wall = True
                 ent.is_moving = False
                 ent.move_speed = 0.0
                 ent.dest_x, ent.dest_y = ent.x, ent.y
@@ -1734,10 +1760,13 @@ class BludrutTeamEnv:
             if (not in_engage) and (not is_ooc_heal) and (not holding_mid) and me_disp < 2.0:
                 r_idle = -0.015
 
-        # Anti-Wall-Push / Solid-Corner-Push (objektif: nol batas strategi, hanya hukum dorong tembok/sudut)
+        # Anti-Wall-Push / Wall-Scraping / Solid-Corner-Push (objektif: nol batas strategi, hanya hukum dorong tembok/sudut)
         r_wall = 0.0
-        if me.attempted_move and me.cell == prev_cell and me_disp < 2.0 and not me.is_stunned and not me.is_resting:
-            r_wall = -0.050
+        if me.attempted_move and me.cell == prev_cell and not me.is_stunned and not me.is_resting:
+            if me_disp < 2.0 or me.hit_solid_wall:
+                r_wall = -0.050
+            elif me.scraped_boundary:
+                r_wall = -0.035
 
         # Potential-Based Cross-Room Door Progress Shaping (zero effect when same-room with enemy!)
         r_nav = 0.0
@@ -1751,9 +1780,9 @@ class BludrutTeamEnv:
                 if me.cell != prev_cell and prev_opp_hops > 0:
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
                     if new_hops < prev_opp_hops:
-                        r_nav += 0.50
-                    elif new_hops > prev_opp_hops and me.hp > 0.50 * me.max_hp:
-                        r_nav -= 0.50
+                        r_nav += 0.40
+                    elif new_hops > prev_opp_hops and me.hp > 0.65 * me.max_hp:
+                        r_nav -= 0.55
                 elif me.cell == prev_cell and me.cell != prev_opp_goal and prev_door_dist > 0.0:
                     cur_door = self._best_door_to_goal(me, prev_opp_goal)
                     if cur_door is not None:

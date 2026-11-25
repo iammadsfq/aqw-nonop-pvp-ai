@@ -57,8 +57,11 @@ let unstuckTargetY = 385;
 const GCD_MS = 1500;
 const lastSkillUseTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
 let lastGcdTs = 0;
+let lastAttackCallTs = 0;
+let lastAttackTarget = "";
 
-function isSkillCooldownReady(skillIndex: number, now: number): boolean {
+// Baca $tha dan world.actions.active SEKALI per tick (bukan 4x!) untuk mencegah IPC storm
+function getSkillsReadySnapshot(now: number): number[] {
   let haste = 0.15;
   try {
     const rawHaste = bot.flash.get<number>("world.myAvatar.dataLeaf.sta.$tha");
@@ -68,21 +71,35 @@ function isSkillCooldownReady(skillIndex: number, now: number): boolean {
   } catch (_) {}
 
   const effGcd = Math.max(750, GCD_MS * (1.0 - haste));
-  if (now - lastGcdTs < effGcd) return false;
+  if (now - lastGcdTs < effGcd) {
+    return [0.0, 0.0, 0.0, 0.0];
+  }
 
-  let baseCd = 2000;
+  let actions: any[] | null = null;
   try {
-    const actions = bot.flash.get<any[] | null>("world.actions.active");
-    const act = Array.isArray(actions) ? actions[skillIndex] : null;
-    if (act) {
-      if (typeof act.cd === "number" && act.cd > 0) baseCd = act.cd;
-      const effCd = baseCd * (1.0 - haste);
-      if (typeof act.ts === "number" && act.ts > 0 && now - act.ts < effCd) return false;
-    }
+    const raw = bot.flash.get<any[] | null>("world.actions.active");
+    if (Array.isArray(raw)) actions = raw;
   } catch (_) {}
 
-  const effCd = baseCd * (1.0 - haste);
-  return now - (lastSkillUseTs[skillIndex] ?? 0) >= effCd;
+  const ready: number[] = [0.0, 0.0, 0.0, 0.0];
+  for (let skillIndex = 1; skillIndex <= 4; skillIndex++) {
+    let baseCd = 2000;
+    let flashReady = true;
+    const act = actions ? actions[skillIndex] : null;
+    if (act) {
+      const parsedCd = typeof act.cd === "number" ? act.cd : Number(act.cd);
+      if (!Number.isNaN(parsedCd) && parsedCd > 0) baseCd = parsedCd;
+      const effCd = baseCd * (1.0 - haste);
+      const parsedTs = typeof act.ts === "number" ? act.ts : Number(act.ts);
+      if (!Number.isNaN(parsedTs) && parsedTs > 0 && now - parsedTs < effCd) {
+        flashReady = false;
+      }
+    }
+    const effCd = baseCd * (1.0 - haste);
+    const localReady = now - (lastSkillUseTs[skillIndex] ?? 0) >= effCd;
+    ready[skillIndex - 1] = flashReady && localReady ? 1.0 : 0.0;
+  }
+  return ready;
 }
 
 function getCurrentTargetPlayerName(): string | null {
@@ -113,7 +130,7 @@ function triggerMovement(
 
   const now = Date.now();
   const isMoving = Boolean(bot.flash.get<boolean>("world.myAvatar.pMC.mcChar.onMove"));
-  const inCombat = Boolean(bot.player.inCombat);
+  const inCombat = tracker.getInCombat();
   const safeSp = tracker.getSafeSelfSp(inCombat);
 
   const intX = Math.round(x);
@@ -231,19 +248,24 @@ function syncStopAtCurrentPos(isStunned: boolean): void {
   } catch (_) {}
 }
 
-function selectTargetInClient(targetName: string, tracker: EntityTracker): void {
+function selectTargetInClient(
+  targetName: string,
+  combatAction: string,
+  tracker: EntityTracker,
+  isRangedClass: boolean
+): void {
   const lower = targetName.toLowerCase();
-  const selfName = tracker.getSelf().username.toLowerCase();
-  const isAllyOrSelf =
-    lower === selfName || tracker.getAllies().some((a) => a.username.toLowerCase() === lower);
+  const self = tracker.getSelf();
+  const selfName = self.username.toLowerCase();
+  const now = Date.now();
 
-  if (isAllyOrSelf) {
-    // Select friendly avatar for Defender's Oath / Bard buffs without initiating hostile attack
-    const allyEnt =
-      lower === selfName
-        ? tracker.getSelf()
-        : tracker.getAllies().find((a) => a.username.toLowerCase() === lower);
-    if (allyEnt && allyEnt.entId > 0) {
+  // Jangan pernah ubah target ke diri sendiri (memutus Auto Attack!)
+  if (lower === selfName) return;
+
+  const allyEnt = tracker.getAllies().find((a) => a.username.toLowerCase() === lower);
+  if (allyEnt) {
+    // Hanya target rekan setim bila memang sedang cast skill friendly ke ally tersebut
+    if (combatAction !== "NONE" && allyEnt.entId > 0) {
       try {
         bot.flash.callGameFunction("world.setTarget", `world.avatars.${allyEnt.entId}`);
       } catch (_) {}
@@ -251,16 +273,34 @@ function selectTargetInClient(targetName: string, tracker: EntityTracker): void 
     return;
   }
 
+  // Hostile target: hanya panggil attackPlayer jika musuh di cell yang sama AND (sedang cast skill ATAU sudah masuk range AA)
+  // agar Flash approachTarget() tidak membajak pergerakan RL saat masih jauh!
+  const enemyEnt = tracker.getEnemies().find((e) => e.username.toLowerCase() === lower);
+  if (!enemyEnt || !enemyEnt.alive || enemyEnt.cell.toLowerCase() !== self.cell.toLowerCase()) {
+    return;
+  }
+  const dx = Math.abs(enemyEnt.x - self.x);
+  const dy = Math.abs(enemyEnt.y - self.y);
+  const inEngage = isRangedClass ? dx <= 840 && dy <= 185 : dx <= 355 && dy <= 48;
+  if (combatAction === "NONE" && !inEngage) {
+    return;
+  }
+
   const curTarget = getCurrentTargetPlayerName();
   if (!bot.player.hasTarget || curTarget !== lower) {
-    bot.combat.attackPlayer(targetName);
+    if (lower !== lastAttackTarget || now - lastAttackCallTs >= 600) {
+      lastAttackTarget = lower;
+      lastAttackCallTs = now;
+      bot.combat.attackPlayer(targetName);
+    }
   }
 }
 
 function executeDecision2v2(
   decision: CombatDecision,
   isStunned: boolean,
-  tracker: EntityTracker
+  tracker: EntityTracker,
+  isRangedClass: boolean
 ): void {
   const now = Date.now();
   const movement = decision.movement;
@@ -270,7 +310,7 @@ function executeDecision2v2(
   wasStunned = isStunned;
 
   if (decision.targetName) {
-    selectTargetInClient(decision.targetName, tracker);
+    selectTargetInClient(decision.targetName, combatAction, tracker, isRangedClass);
   }
 
   let execX = movement.targetX;
@@ -394,7 +434,7 @@ function executeDecision2v2(
     }
   } else if (now - lastStandLogTime >= 2000) {
     lastStandLogTime = now;
-    const safeSp = tracker.getSafeSelfSp(Boolean(bot.player.inCombat));
+    const safeSp = tracker.getSafeSelfSp(tracker.getInCombat());
     bot.log(`${decision.reason} | SafeSP:${Math.round(safeSp)}${isStunned ? " [STUNNED]" : ""}`);
   }
 }
@@ -436,7 +476,11 @@ export default async function main(): Promise<void> {
       bot.sleep(1000);
     }
 
-    attachCombatTelemetryListeners();
+    attachCombatTelemetryListeners({
+      onlySelf: true,
+      includeSnapshots: false,
+      getInCombat: () => tracker.getInCombat(),
+    });
 
     const serverPvpTeam =
       bot.flash.get<number>("world.myAvatar.objData.pvpTeam") ??
@@ -457,7 +501,8 @@ export default async function main(): Promise<void> {
       bot.flash.get<string>("world.myAvatar.objData.strClassName") ?? "Battle Warrior";
     bot.log(`[TeamSync 2v2] Tim: ${isRedTeam ? "RED" : "BLUE"} | Safezone: ${safezoneCell} | Class: ${detectedClass}`);
 
-    let oocTimer = 10.0;
+    let cachedClassName = detectedClass;
+    let lastClassCheckTs = Date.now();
     let lastLoopTs = Date.now();
     let isResting = false;
 
@@ -468,15 +513,12 @@ export default async function main(): Promise<void> {
 
       if (!bot.player.alive) {
         isResting = false;
-        oocTimer = 10.0;
         lastSprintTime = 0;
+        lastAttackTarget = "";
         resetTeamPolicyState();
         bot.sleep(500);
         continue;
       }
-
-      tracker.tick(dt);
-      oocTimer = bot.player.inCombat ? 0.0 : Math.min(12.0, oocTimer + dt);
 
       const curCell = bot.player.cell;
       if (curCell.toLowerCase() !== currentCellTracker.toLowerCase()) {
@@ -490,11 +532,18 @@ export default async function main(): Promise<void> {
         lastSentDoorCell = "";
         lastSentDoorTime = 0;
         lastSprintTime = 0;
+        lastAttackTarget = "";
         currentCellTracker = curCell;
         doorStuckTimer = 0;
         isUnstucking = false;
         bot.sleep(150);
+        // Segera continue agar iterasi berikutnya memanggil tracker.tick() dengan koordinat spawn baru (bukan stale!)
+        continue;
       }
+
+      tracker.tick(dt);
+      const inCombat = tracker.getInCombat();
+      const oocTimer = tracker.getTimeSinceCombatSec();
 
       const inMySafezone = curCell.toLowerCase() === safezoneCell.toLowerCase();
       const hpPct = bot.player.maxHealth > 0 ? bot.player.health / bot.player.maxHealth : 1.0;
@@ -517,25 +566,26 @@ export default async function main(): Promise<void> {
         isResting = false;
       }
 
-      const skillsReady = [
-        isSkillCooldownReady(1, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(2, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(3, now) ? 1.0 : 0.0,
-        isSkillCooldownReady(4, now) ? 1.0 : 0.0,
-      ];
+      const skillsReady = getSkillsReadySnapshot(now);
 
-      const curClassName =
-        bot.flash.get<string>("world.myAvatar.objData.strClassName") ?? detectedClass;
+      if (now - lastClassCheckTs >= 3000) {
+        lastClassCheckTs = now;
+        const freshClass = bot.flash.get<string>("world.myAvatar.objData.strClassName");
+        if (freshClass) cachedClassName = freshClass;
+      }
+      const clsLower = cachedClassName.toLowerCase();
+      const isRangedClass = clsLower.includes("bard") || clsLower.includes("healer");
+
       const decision = inferTeam2v2Decision(
         tracker,
-        curClassName,
+        cachedClassName,
         skillsReady,
-        bot.player.inCombat,
+        inCombat,
         oocTimer,
         0.0
       );
 
-      executeDecision2v2(decision, tracker.getSelf().isStunned, tracker);
+      executeDecision2v2(decision, tracker.getSelf().isStunned, tracker, isRangedClass);
       bot.sleep(100);
     }
   } catch (e) {
