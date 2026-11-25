@@ -222,9 +222,6 @@ class TeamEntity:
     touched_mid: bool = False
     illegal_sz_entered: bool = False
     entered_deadend_cell: str = ""
-    last_left_cell: str = ""
-    time_since_door: float = 99.0
-    bounced_door: bool = False
     attempted_move: bool = False
     used_sprint: bool = False
     sprint_rem: float = 0.0
@@ -365,9 +362,6 @@ class TeamEntity:
         self.touched_mid = False
         self.illegal_sz_entered = False
         self.entered_deadend_cell = ""
-        self.last_left_cell = ""
-        self.time_since_door = 99.0
-        self.bounced_door = False
         self.attempted_move = False
         self.used_sprint = False
         self.sprint_rem = 0.0
@@ -1143,7 +1137,6 @@ class BludrutTeamEnv:
 
         ent.gcd_rem = max(0.0, ent.gcd_rem - self.DT)
         ent.sprint_rem = max(0.0, ent.sprint_rem - self.DT)
-        ent.time_since_door += self.DT
         for i in range(len(ent.cooldowns)):
             ent.cooldowns[i] = max(0.0, ent.cooldowns[i] - self.DT)
 
@@ -1278,10 +1271,6 @@ class BludrutTeamEnv:
                 elif door.target_cell in ("Captain0", "Captain1", "Resource0B", "Resource1B"):
                     ent.entered_deadend_cell = door.target_cell
                 prev_cell = ent.cell
-                if door.target_cell == ent.last_left_cell and ent.time_since_door < 2.5:
-                    ent.bounced_door = True
-                ent.last_left_cell = prev_cell
-                ent.time_since_door = 0.0
                 ent.cell = door.target_cell
                 ent.x = door.spawn_x
                 ent.y = door.spawn_y
@@ -1745,16 +1734,10 @@ class BludrutTeamEnv:
             if (not in_engage) and (not is_ooc_heal) and (not holding_mid) and me_disp < 2.0:
                 r_idle = -0.015
 
-        # Anti-Wall-Push / Solid-Corner-Push (perkuat -0.05 agar nol stuck di x=35/930 y=255!)
+        # Anti-Wall-Push / Solid-Corner-Push (objektif: nol batas strategi, hanya hukum dorong tembok/sudut)
         r_wall = 0.0
         if me.attempted_move and me.cell == prev_cell and me_disp < 2.0 and not me.is_stunned and not me.is_resting:
             r_wall = -0.050
-
-        # Anti Door Ping-Pong (bolak-balik pintu A->B->A dalam <2.5s saat musuh tidak di cell tujuan)
-        if me.bounced_door:
-            if not any(e.is_alive and e.cell == me.cell for e in self.players if e.team != me.team):
-                r_reg -= 0.35
-            me.bounced_door = False
 
         # Potential-Based Cross-Room Door Progress Shaping (zero effect when same-room with enemy!)
         r_nav = 0.0
