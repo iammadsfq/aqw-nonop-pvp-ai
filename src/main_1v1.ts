@@ -1,16 +1,17 @@
 /**
  * @file main_1v1.ts
- * @description Entry-point script for 1v1 Non-OP BludrutBrawl in Turu with Pure RL Multi-Head Policy.
+ * @description Entry-point script for 1v1 Non-OP BludrutBrawl in Turu with Unified Pure RL Reactive PvP v3 Policy.
+ * Supports all 5 legal Non-OP classes (Battle Warrior, Battle Bard, Classic Ninja, Classic Defender, Classic Dragonlord).
  * Run with:
  *   ./scripts/run-turu-headless.sh --user <user> --server <server> --run-script src/main_1v1.ts
  */
 
 import { bot } from "turu";
 import {
-  initInferenceSession,
-  inferBattleWarriorDecision,
-  resetPolicyState,
-} from "./ai/nn_inference";
+  inferTeam2v2Decision,
+  loadTeamWeights,
+  resetTeamPolicyState,
+} from "./ai/nn_inference_2v2";
 import {
   AQW_DEFAULT_WALK_SPEED,
   AQW_SPRINT_STAMINA_COST,
@@ -56,20 +57,15 @@ let unstuckUntil = 0;
 let unstuckTargetX = 488;
 let unstuckTargetY = 385;
 
-// Pure Cooldown Tracking (Independen dari Target/Jarak di Flash)
-const SKILL_COOLDOWNS: Record<number, number> = {
-  0: 2000,   // AA Auto Attack (2.0s)
-  1: 2000,   // S1 Decisive Strike (2.0s)
-  2: 10000,  // S2 Imbalancing Strike (10.0s)
-  3: 15000,  // S3 Prepared Strike (15.0s)
-  4: 30000,  // S4 On Guard (30.0s)
-};
+// Pure Cooldown Tracking (Multi-Class: baca CD aktual dari world.actions.active, konfirmasi via packetSent %gar%)
 const GCD_MS = 1500;
 const SKILL_ATTEMPT_DEBOUNCE_MS = 250;
 const lastSkillAttemptTs: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0 };
+let lastAttackCallTs = 0;
+let lastAttackTarget = "";
 let cachedCurRoom = 1;
 let cachedCurRoomTs = 0;
-let cachedHaste = 0.1327;
+let cachedHaste = 0.15;
 let cachedHasteTs = 0;
 let cachedActionsSnapshot: any[] | null = null;
 let cachedActionsTs = 0;
@@ -78,7 +74,7 @@ function getSkillsReadySnapshot1v1(
   now: number,
   enemyInSameRoom: boolean,
   tracker: EntityTracker
-): number[] {
+): { ready: number[]; cdFracs: number[] } {
   if (now - cachedHasteTs >= 1500) {
     cachedHasteTs = now;
     try {
@@ -91,9 +87,7 @@ function getSkillsReadySnapshot1v1(
 
   const effGcd = Math.max(750, GCD_MS * (1.0 - cachedHaste));
   const confirmedGcdTs = tracker.getConfirmedGcdTs();
-  if (confirmedGcdTs > 0 && now - confirmedGcdTs < effGcd) {
-    return [0.0, 0.0, 0.0, 0.0];
-  }
+  const inGcd = confirmedGcdTs > 0 && now - confirmedGcdTs < effGcd;
 
   const actionsTtl = enemyInSameRoom ? 250 : 1000;
   if (!cachedActionsSnapshot || now - cachedActionsTs >= actionsTtl) {
@@ -105,8 +99,9 @@ function getSkillsReadySnapshot1v1(
   }
 
   const ready: number[] = [0.0, 0.0, 0.0, 0.0];
+  const cdFracs: number[] = [0.0, 0.0, 0.0, 0.0];
   for (let skillIndex = 1; skillIndex <= 4; skillIndex++) {
-    let baseCd = SKILL_COOLDOWNS[skillIndex] ?? 2000;
+    let baseCd = 2000;
     let remMs = 0;
     const act = cachedActionsSnapshot ? cachedActionsSnapshot[skillIndex] : null;
     if (act) {
@@ -124,10 +119,11 @@ function getSkillsReadySnapshot1v1(
     if (confirmedTs > 0 && now - confirmedTs < effCd) {
       remMs = Math.max(remMs, effCd - (now - confirmedTs));
     }
+    cdFracs[skillIndex - 1] = Math.min(1.0, Math.max(0.0, remMs / effCd));
     const attemptOk = now - (lastSkillAttemptTs[skillIndex] ?? 0) >= SKILL_ATTEMPT_DEBOUNCE_MS;
-    ready[skillIndex - 1] = remMs <= 0 && attemptOk ? 1.0 : 0.0;
+    ready[skillIndex - 1] = !inGcd && remMs <= 0 && attemptOk ? 1.0 : 0.0;
   }
-  return ready;
+  return { ready, cdFracs };
 }
 
 function getCurrentTargetPlayerName(): string | null {
@@ -330,11 +326,48 @@ function syncStopAtCurrentPos(isStunned: boolean): void {
   lastSentWalkTime = now;
   lastSentDoorCell = "";
 
-  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  const curRoom = cachedCurRoom;
   try {
     bot.send.packet(`%xt%zm%mv%${curRoom}%${curX}%${curY}%${AQW_DEFAULT_WALK_SPEED}%`, "String");
     bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", curX, curY, AQW_DEFAULT_WALK_SPEED);
   } catch (_) {}
+}
+
+function selectTargetInClient1v1(
+  targetName: string,
+  combatAction: string,
+  tracker: EntityTracker,
+  isRangedClass: boolean
+): void {
+  const lower = targetName.toLowerCase();
+  const self = tracker.getSelf();
+  const selfName = self.username.toLowerCase();
+  const now = Date.now();
+
+  // Jangan pernah ubah target ke diri sendiri (memutus Auto Attack!)
+  if (lower === selfName) return;
+
+  // Hostile target: hanya panggil attackPlayer jika musuh di cell yang sama AND (sedang cast skill ATAU sudah masuk range AA)
+  // agar Flash approachTarget() tidak membajak pergerakan RL saat masih jauh!
+  const enemyEnt = tracker.getEnemies().find((e) => e.username.toLowerCase() === lower);
+  if (!enemyEnt || !enemyEnt.alive || enemyEnt.cell.toLowerCase() !== self.cell.toLowerCase()) {
+    return;
+  }
+  const dx = Math.abs(enemyEnt.x - self.x);
+  const dy = Math.abs(enemyEnt.y - self.y);
+  const inEngage = isRangedClass ? dx <= 840 && dy <= 185 : dx <= 355 && dy <= 48;
+  if (combatAction === "NONE" && !inEngage) {
+    return;
+  }
+
+  const curTarget = getCurrentTargetPlayerName();
+  if (!bot.player.hasTarget || curTarget !== lower) {
+    if (lower !== lastAttackTarget || now - lastAttackCallTs >= 600) {
+      lastAttackTarget = lower;
+      lastAttackCallTs = now;
+      bot.combat.attackPlayer(targetName);
+    }
+  }
 }
 
 /**
@@ -344,6 +377,7 @@ function executeDecision(
   decision: CombatDecision,
   isStunned: boolean,
   tracker: EntityTracker,
+  isRangedClass: boolean,
   enemyInSameRoom: boolean
 ): void {
   const now = Date.now();
@@ -356,12 +390,9 @@ function executeDecision(
   }
   wasStunned = isStunned;
 
-  // 1. Target Synchronization
-  const currentTargetName = getCurrentTargetPlayerName();
-  const desiredTargetName = decision.targetName?.toLowerCase() ?? "";
-
-  if (desiredTargetName && (!bot.player.hasTarget || currentTargetName !== desiredTargetName)) {
-    bot.combat.attackPlayer(decision.targetName!);
+  // 1. Target Synchronization (aman terhadap self-buff & tidak membajak approachTarget dari jauh)
+  if (decision.targetName) {
+    selectTargetInClient1v1(decision.targetName, combatAction, tracker, isRangedClass);
   }
 
   let execX = movement.targetX;
@@ -568,13 +599,10 @@ export default async function main(): Promise<void> {
     bot.options.aggroMonsters = false;
     bot.options.aggroAllMonsters = false;
     bot.options.attackWithoutTarget = false;
-    bot.log(`1`)
-    // 2. Inisialisasi ONNX Runtime Inference Session
-    const session = initInferenceSession();
-    bot.log(`2`)
+    // 2. Muat Unified Pure RL Reactive PvP v3 Weights (berbagi otak dengan 2v2, support semua 5 class Non-OP)
+    loadTeamWeights();
     // 3. Inisialisasi Telemetry Observer (EntityTracker)
     const tracker = new EntityTracker();
-    bot.log(`3`)
     // 4. Join arena jika belum di dalam
     if (bot.map.name.toLowerCase() !== "bludrutbrawl") {
       const joinCell = isRedTeam ? "Enter1" : "Enter0";
@@ -583,7 +611,6 @@ export default async function main(): Promise<void> {
       bot.wait.forMapLoad("bludrutbrawl", 30);
       bot.sleep(1000);
     }
-    bot.log(`4`)
 
     // Telemetry recorder opt-in (set AQW_TELEMETRY=1 saat debugging; default OFF agar nol overhead disk/IPC)
     const enableTelemetry = typeof process !== "undefined" && process.env?.AQW_TELEMETRY === "1";
@@ -611,7 +638,12 @@ export default async function main(): Promise<void> {
     }
     config.safezoneCell = safezoneCell;
     config.combatCell = combatCell;
-    bot.log(`[TeamSync] Tim terverifikasi: ${isRedTeam ? "RED" : "BLUE"}. Safezone: ${safezoneCell}`);
+    const detectedClass =
+      bot.flash.get<string>("world.myAvatar.objData.strClassName") ?? "Battle Warrior";
+    bot.log(`[TeamSync 1v1] Tim terverifikasi: ${isRedTeam ? "RED" : "BLUE"} | Safezone: ${safezoneCell} | Class: ${detectedClass}`);
+
+    let cachedClassName = detectedClass;
+    let lastClassCheckTs = Date.now();
 
     const wave: WaveTrackerState = {
       waveNumber: 1,
@@ -643,7 +675,8 @@ export default async function main(): Promise<void> {
         isResting = false;
         oocTimer = 10.0;
         lastSprintTime = 0;
-        resetPolicyState();
+        lastAttackTarget = "";
+        resetTeamPolicyState();
         bot.sleep(500);
         continue;
       }
@@ -661,6 +694,7 @@ export default async function main(): Promise<void> {
         lastSentDoorCell = "";
         lastSentDoorTime = 0;
         lastSprintTime = 0;
+        lastAttackTarget = "";
         currentCellTracker = curCell;
         doorStuckTimer = 0;
         isUnstucking = false;
@@ -730,29 +764,38 @@ export default async function main(): Promise<void> {
           wave.waveActive = false;
           wave.opponentKilledInWave = false;
           wave.canReturnToSafezone = false;
-          resetPolicyState();
+          resetTeamPolicyState();
         }
       } else {
         isResting = false;
       }
 
-      // E. Status Kesiapan Skill Murni [S1..S4] (AA berjalan otomatis saat target engaged)
+      // E. Status Kesiapan Skill Murni [S1..S4] + fraksi cooldown (AA berjalan otomatis saat target engaged)
       const enemyInSameRoom = Boolean(oppInRoom);
-      const skillsReady = getSkillsReadySnapshot1v1(now, enemyInSameRoom, tracker);
+      const { ready: skillsReady, cdFracs: skillsCdFracs } = getSkillsReadySnapshot1v1(now, enemyInSameRoom, tracker);
 
-      // F. Pure RL Forward Inference (Deterministic)
-      const decision = inferBattleWarriorDecision(
+      if (now - lastClassCheckTs >= 3000) {
+        lastClassCheckTs = now;
+        const freshClass = bot.flash.get<string>("world.myAvatar.objData.strClassName");
+        if (freshClass) cachedClassName = freshClass;
+      }
+      const clsLower = cachedClassName.toLowerCase();
+      const isRangedClass = clsLower.includes("bard") || clsLower.includes("healer");
+
+      // F. Pure RL Forward Inference (Unified Reactive PvP v3, Deterministic)
+      const decision = inferTeam2v2Decision(
         tracker,
-        session,
+        cachedClassName,
         skillsReady,
         inCombatNow,
         oocTimer,
-        { deterministic: true }
+        0.0,
+        skillsCdFracs
       );
 
       // G. Eksekusi Fisik Murni Tanpa Override Koordinat
       const selfEntity = tracker.getSelf();
-      executeDecision(decision, selfEntity.isStunned, tracker, enemyInSameRoom);
+      executeDecision(decision, selfEntity.isStunned, tracker, isRangedClass, enemyInSameRoom);
 
       bot.sleep(100); // 10 Hz cycle tick
     }

@@ -292,7 +292,7 @@ function syncStopAtCurrentPos(isStunned: boolean): void {
   lastSentWalkTime = now;
   lastSentDoorCell = "";
 
-  const curRoom = bot.flash.get<number>("world.curRoom") ?? 1;
+  const curRoom = cachedCurRoom;
   try {
     bot.send.packet(`%xt%zm%mv%${curRoom}%${curX}%${curY}%${AQW_DEFAULT_WALK_SPEED}%`, "String");
     bot.flash.callGameFunction("world.myAvatar.pMC.walkTo", curX, curY, AQW_DEFAULT_WALK_SPEED);
