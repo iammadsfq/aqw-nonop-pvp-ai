@@ -664,6 +664,7 @@ def evaluate_policy_2v2(
                 target_kills=target_kills,
                 arena_colosseum=arena_colosseum,
                 colosseum_doors=colosseum_doors,
+                weapon_rng_mode="stable",  # Zero coin-flip noise for reliable BEST checkpoint selection (training stays 0-60 unstable!)
             )
             obs_list, _ = env.reset()
             h_blue = torch.zeros(1, 2, policy.hidden_dim, device=device)
@@ -763,6 +764,7 @@ def evaluate_policy_2v2(
             arena_colosseum=arena_colosseum,
             colosseum_doors=colosseum_doors,
             force_1v1=True,
+            weapon_rng_mode="stable",
         )
         obs1, _ = env1.reset()
         h1 = torch.zeros(1, 1, policy.hidden_dim, device=device)
@@ -882,11 +884,13 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     blue_fixed = [resolve_class_name(x) for x in args.blue_comp.split(",")] if args.blue_comp else None
     red_fixed = [resolve_class_name(x) for x in args.red_comp.split(",")] if args.red_comp else None
 
-    # Weighted sparring pool: 30% KiteAndPoke, 30% ReactiveCounter, 20% FocusRushers, 20% ProtectSupport
+    # Weighted sparring pool: 40% KiteAndPoke, 35% ReactiveCounter, 15% FocusRushers, 10% ProtectSupport
     archetypes = [
-        "KiteAndPoke", "KiteAndPoke", "KiteAndPoke",
+        "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke",
+        "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke",
+        "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter",
         "ReactiveCounter", "ReactiveCounter", "ReactiveCounter",
-        "FocusRushers", "FocusRushers",
+        "FocusRushers", "FocusRushers", "FocusRushers",
         "ProtectSupport", "ProtectSupport",
     ]
     envs: List[BludrutTeamEnv] = []
