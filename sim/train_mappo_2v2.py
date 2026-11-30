@@ -1412,13 +1412,14 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 + 0.30 * ev["min_wr"]
                 + 0.15 * ev.get("wr_1v1", 0.5)
                 + 0.10 * min(ev["blue_wr"], ev["red_wr"])
+                - 0.12 * ev.get("stand_pct", 0.0)
+                - 0.0012 * min(150.0, ev["wall_stuck_per_ep"])
+                - 0.0008 * min(150.0, ev.get("wall_scrape_per_ep", 0.0))
             )
             if doors_active:
                 score += (
                     0.35 * max(-1.0, min(1.0, ev["door_align"]))
-                    + 0.10 * ev.get("together_pct", 0.0)
-                    - 0.0012 * min(150.0, ev["wall_stuck_per_ep"])
-                    - 0.0008 * min(150.0, ev.get("wall_scrape_per_ep", 0.0))
+                    + 0.12 * ev.get("together_pct", 0.0)
                     - 0.015 * min(15.0, ev.get("bad_door_per_ep", 0.0))
                 )
             print(
