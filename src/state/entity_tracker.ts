@@ -87,6 +87,8 @@ export class EntityTracker {
   private entities = new Map<string, TrackedEntity>();
   private entIdToName = new Map<number, string>();
   private lastTeamProbeTs = new Map<string, number>();
+  private lastClassProbeTs = new Map<string, number>();
+  private lastSelfStuProbeTs = 0;
   private myUsername: string = "";
   private myPvpTeam: number = -1; // -1: Unknown, 0: Blue, 1: Red
   // Server-authoritative conservative SP tracking (anti sprint-desync)
@@ -231,6 +233,7 @@ export class EntityTracker {
     this.entities.clear();
     this.entIdToName.clear();
     this.lastTeamProbeTs.clear();
+    this.lastClassProbeTs.clear();
     this.serverSp = 100;
     this.lastServerSpTs = Date.now();
     this.lastLocalSprintTs = 0;
@@ -784,6 +787,13 @@ export class EntityTracker {
           const lastProbe = this.lastTeamProbeTs.get(uName) ?? 0;
           if (nowTick - lastProbe >= 2000) {
             this.lastTeamProbeTs.set(uName, nowTick);
+            if (!ent.entId) {
+              const uoId = bot.flash?.get<number>(`world.uoTree.${uName}.entID`);
+              if (typeof uoId === "number" && uoId > 0) {
+                ent.entId = uoId;
+                this.entIdToName.set(uoId, uName);
+              }
+            }
             const uoTeam =
               bot.flash?.get<number>(`world.uoTree.${uName}.pvpTeam`) ??
               (ent.entId > 0 ? bot.flash?.get<number>(`world.avatars.${ent.entId}.objData.pvpTeam`) : undefined);
@@ -802,6 +812,46 @@ export class EntityTracker {
             }
           }
         }
+        // Probe className lawan/rekan dari Flash bila start di tengah map (paket initUserDatas sudah lewat!)
+        const lastClsProbe = this.lastClassProbeTs.get(uName) ?? 0;
+        const clsProbeInterval = ent.className ? 10000 : 1500;
+        if (nowTick - lastClsProbe >= clsProbeInterval) {
+          this.lastClassProbeTs.set(uName, nowTick);
+          try {
+            const flashCls =
+              (ent.entId > 0
+                ? bot.flash?.get<string>(`world.avatars.${ent.entId}.objData.strClassName`)
+                : undefined) ??
+              bot.flash?.get<string>(`world.uoTree.${uName}.strClassName`);
+            if (typeof flashCls === "string" && flashCls.trim().length > 0 && flashCls !== ent.className) {
+              ent.className = flashCls.trim();
+              ent.roleCategory = this.resolveRoleCategory(ent.className);
+              this.recalculateAuras(ent);
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    // Bootstrap self className & base stu stats bila script dimulai saat sudah berada di dalam map
+    if (this.myUsername && (!this.hasSelfStuStats || !this.entities.get(this.myUsername)?.className)) {
+      const nowSelfProbe = Date.now();
+      if (nowSelfProbe - this.lastSelfStuProbeTs >= 2500) {
+        this.lastSelfStuProbeTs = nowSelfProbe;
+        try {
+          const selfEnt = this.getOrCreateEntity(this.myUsername);
+          const myCls = bot.flash?.get<string>("world.myAvatar.objData.strClassName");
+          if (typeof myCls === "string" && myCls.trim().length > 0) {
+            selfEnt.className = myCls.trim();
+            selfEnt.roleCategory = this.resolveRoleCategory(selfEnt.className);
+          }
+          if (!this.hasSelfStuStats) {
+            const sta = bot.flash?.get<Record<string, number> | null>("world.myAvatar.dataLeaf.sta");
+            if (sta && typeof sta === "object") {
+              this.handleStu({ sta, wDPS: 1 });
+            }
+          }
+        } catch (_) {}
       }
     }
 

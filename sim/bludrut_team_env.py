@@ -127,6 +127,10 @@ PRIV_PER_SLOT_DIM = 5   # 4 CDs + SP
 GLOBAL_CRITIC_EXTRA = 10
 
 
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
 def get_obs_dims(team_size: int = 2) -> Tuple[int, int, int]:
     """Returns (n_slots, actor_obs_dim, critic_obs_dim) for N vs N."""
     n_slots = 2 * team_size - 1
@@ -157,8 +161,8 @@ def parse_team_action(raw: RawTeamAction) -> TeamActionSpec:
         combat_act=int(raw[0]),
         target_act=int(raw[1]),
         move_type=int(raw[2]),
-        target_dx=float(np.clip(raw[3], -1.0, 1.0)),
-        target_dy=float(np.clip(raw[4], -1.0, 1.0)),
+        target_dx=_clamp(float(raw[3]), -1.0, 1.0),
+        target_dy=_clamp(float(raw[4]), -1.0, 1.0),
     )
 
 
@@ -512,8 +516,13 @@ class BludrutTeamEnv:
         self.target_kills = target_kills
         self.arena_colosseum = arena_colosseum
         self.colosseum_doors = colosseum_doors
-        if arena_colosseum and max_match_time == DEFAULT_MAX_MATCH_TIME:
-            self.max_match_time = 240.0
+        if max_match_time == DEFAULT_MAX_MATCH_TIME:
+            if target_kills == 1:
+                self.max_match_time = 90.0 if arena_colosseum else 120.0
+            elif arena_colosseum:
+                self.max_match_time = 240.0
+            else:
+                self.max_match_time = max_match_time
         else:
             self.max_match_time = max_match_time
 
@@ -652,13 +661,12 @@ class BludrutTeamEnv:
 
         if self.arena_colosseum:
             if not self.colosseum_doors:
-                # Stage 1: Pure Colosseum duel in Crosslower (compact mid-floor spawn so engagement is immediate!)
+                # Stage 1: Symmetric 50/50 Left/Right Colosseum spawn (eliminates left-to-right directional bias!)
+                swap_lr = self.rng.random() < 0.5
                 for p in self.players:
-                    if p.team == 0:
-                        px = self.rng.uniform(220.0, 440.0)
-                    else:
-                        px = self.rng.uniform(520.0, 740.0)
-                    py = self.rng.uniform(320.0, 445.0)
+                    on_left = (p.team == 0) ^ swap_lr
+                    px = self.rng.uniform(200.0, 440.0) if on_left else self.rng.uniform(520.0, 760.0)
+                    py = self.rng.uniform(300.0, 460.0)
                     p.reset("Crosslower", px, py)
                     p.touched_mid = True
             else:
@@ -719,9 +727,11 @@ class BludrutTeamEnv:
                     jitter = (p.slot_in_team - 0.5) * 35.0
                     p.reset(sz, SAFEZONE_SPAWN[sz]["x"] + jitter, SAFEZONE_SPAWN[sz]["y"])
             else:
-                # Mid Brawl (both teams directly in Crosslower)
+                # Mid Brawl (both teams directly in Crosslower, 50/50 left-right symmetric!)
+                swap_lr = self.rng.random() < 0.5
                 for p in self.players:
-                    px = self.rng.uniform(135.0, 450.0) if p.team == 0 else self.rng.uniform(510.0, 845.0)
+                    on_left = (p.team == 0) ^ swap_lr
+                    px = self.rng.uniform(135.0, 450.0) if on_left else self.rng.uniform(510.0, 845.0)
                     p.reset("Crosslower", px, self.rng.uniform(315.0, 465.0))
                     p.touched_mid = True
 
@@ -735,14 +745,14 @@ class BludrutTeamEnv:
                 p.respawn_timer = 999999.0
 
         self._init_npcs()
-        return self.get_all_obs(), self.get_all_critic_obs()
+        return self.get_all_obs_and_critic()
 
     # --------------------------------------------------------------------------
     # DOOR PERCEPTION & OBSERVATION BUILDERS
     # --------------------------------------------------------------------------
     def _door_rel_vec(self, me: TeamEntity, door: DoorTrigger, avoid_center_door: bool = True) -> Tuple[float, float]:
         if door.y_min >= 450.0:
-            door_x = float(np.clip(me.x, door.x_min, door.x_max))
+            door_x = _clamp(me.x, door.x_min, door.x_max)
             door_y = 485.0
         else:
             door_x = 0.5 * (door.x_min + door.x_max)
@@ -758,7 +768,7 @@ class BludrutTeamEnv:
                         ox_min, ox_max = obs_band
                         if ox_min <= me.x <= ox_max and me.y < 335.0:
                             # Tepat di bawah pintu tengah (mis. baru spawn dari Crossupper di y=308): tarik miring-turun menjauh dulu
-                            door_x = float(np.clip(me.x + (140.0 if door_x > me.x else -140.0), FLOOR_X_MIN, FLOOR_X_MAX))
+                            door_x = _clamp(me.x + (140.0 if door_x > me.x else -140.0), FLOOR_X_MIN, FLOOR_X_MAX)
                             door_y = 395.0
                         elif (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
                             door_y = 390.0
@@ -767,8 +777,8 @@ class BludrutTeamEnv:
                         door_y = max(door_y, 355.0)
                 if door_y < 330.0 and seg_hits_solid(me.cell, me.x, me.y, door_x, door_y):
                     door_y = 360.0
-        dx = float(np.clip((door_x - me.x) / FLOOR_WIDTH, -1.0, 1.0))
-        dy = float(np.clip((door_y - me.y) / FLOOR_HEIGHT, -1.0, 1.0))
+        dx = _clamp((door_x - me.x) / FLOOR_WIDTH, -1.0, 1.0)
+        dy = _clamp((door_y - me.y) / FLOOR_HEIGHT, -1.0, 1.0)
         return dx, dy
 
     def _best_door_to_goal(self, me: TeamEntity, goal_cell: str) -> Optional[DoorTrigger]:
@@ -912,14 +922,16 @@ class BludrutTeamEnv:
         hops_norm = min(1.0, CELL_GRAPH_DIST.get((me.cell, other.cell), 5) / 5.0)
 
         if same_cell:
-            rel_x = float(np.clip((other.x - me.x) / FLOOR_WIDTH, -1.0, 1.0))
-            rel_y = float(np.clip((other.y - me.y) / FLOOR_HEIGHT, -1.0, 1.0))
-            melee_dx = float(np.clip((other.x - me.x) / MELEE_RANGE_X, -1.0, 1.0))
-            melee_dy = float(np.clip((other.y - me.y) / MELEE_RANGE_Y, -1.0, 1.0))
-            in_melee = 1.0 if (abs(other.x - me.x) <= MELEE_RANGE_X and abs(other.y - me.y) <= MELEE_RANGE_Y) else 0.0
-            in_ranged = 1.0 if (abs(other.x - me.x) <= RANGED_RANGE_X and abs(other.y - me.y) <= RANGED_RANGE_Y) else 0.0
-            ent_vx = float(np.clip(other.vx / VEL_NORM_PX_S, -1.0, 1.0))
-            ent_vy = float(np.clip(other.vy / VEL_NORM_PX_S, -1.0, 1.0))
+            dx_e = other.x - me.x
+            dy_e = other.y - me.y
+            rel_x = _clamp(dx_e / FLOOR_WIDTH, -1.0, 1.0)
+            rel_y = _clamp(dy_e / FLOOR_HEIGHT, -1.0, 1.0)
+            melee_dx = _clamp(dx_e / MELEE_RANGE_X, -1.0, 1.0)
+            melee_dy = _clamp(dy_e / MELEE_RANGE_Y, -1.0, 1.0)
+            in_melee = 1.0 if (abs(dx_e) <= MELEE_RANGE_X and abs(dy_e) <= MELEE_RANGE_Y) else 0.0
+            in_ranged = 1.0 if (abs(dx_e) <= RANGED_RANGE_X and abs(dy_e) <= RANGED_RANGE_Y) else 0.0
+            ent_vx = _clamp(other.vx / VEL_NORM_PX_S, -1.0, 1.0)
+            ent_vy = _clamp(other.vy / VEL_NORM_PX_S, -1.0, 1.0)
         else:
             rel_x = rel_y = melee_dx = melee_dy = 0.0
             in_melee = in_ranged = 0.0
@@ -965,10 +977,12 @@ class BludrutTeamEnv:
         feats = self._extract_self_features(me)
         for slot_ent in self.get_slots_for(me):
             feats.extend(self._extract_entity_features(me, slot_ent))
-        return np.clip(np.array(feats, dtype=np.float32), -1.0, 1.0)
+        arr = np.asarray(feats, dtype=np.float32)
+        np.clip(arr, -1.0, 1.0, out=arr)
+        return arr
 
-    def get_critic_obs(self, me: TeamEntity) -> np.ndarray:
-        actor_obs = self.get_obs(me)
+    def get_critic_obs(self, me: TeamEntity, precomputed_actor_obs: Optional[np.ndarray] = None) -> np.ndarray:
+        actor_obs = precomputed_actor_obs if precomputed_actor_obs is not None else self.get_obs(me)
         priv: List[float] = []
         slots = self.get_slots_for(me)
         for s in slots:
@@ -988,10 +1002,11 @@ class BludrutTeamEnv:
         enemies_here = sum(1 for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive and p.cell == me.cell) / eff_ts
         team_hp_my = sum(p.hp / p.max_hp for p in self.players if p.team == me.team and p.is_active_in_match and p.is_alive) / eff_ts
         team_hp_op = sum(p.hp / p.max_hp for p in self.players if p.team != me.team and p.is_active_in_match and p.is_alive) / eff_ts
+        tk_f = max(1.0, float(self.target_kills))
         priv.extend([
-            float(np.clip((my_k - op_k) / max(1.0, float(self.target_kills)), -1.0, 1.0)),
-            my_k / max(1.0, float(self.target_kills)),
-            op_k / max(1.0, float(self.target_kills)),
+            _clamp((my_k - op_k) / tk_f, -1.0, 1.0),
+            my_k / tk_f,
+            op_k / tk_f,
             self.match_time / max(1.0, self.max_match_time),
             allies_alive,
             enemies_alive,
@@ -1000,13 +1015,48 @@ class BludrutTeamEnv:
             team_hp_my,
             team_hp_op,
         ])
-        return np.concatenate([actor_obs, np.clip(np.array(priv, dtype=np.float32), -1.0, 1.0)])
+        out = np.empty(self.critic_obs_dim, dtype=np.float32)
+        out[:self.actor_obs_dim] = actor_obs
+        priv_arr = np.asarray(priv, dtype=np.float32)
+        np.clip(priv_arr, -1.0, 1.0, out=priv_arr)
+        out[self.actor_obs_dim:] = priv_arr
+        return out
 
     def get_all_obs(self) -> List[np.ndarray]:
         return [self.get_obs(p) for p in self.players]
 
     def get_all_critic_obs(self) -> List[np.ndarray]:
         return [self.get_critic_obs(p) for p in self.players]
+
+    def get_all_obs_and_critic(
+        self,
+        need_obs_indices: Optional[Sequence[int]] = None,
+        need_critic_indices: Optional[Sequence[int]] = None,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        """Fast single-pass builder: reuses actor_obs inside critic_obs & skips unused scripted agents."""
+        obs_set = set(need_obs_indices) if need_obs_indices is not None else None
+        crit_set = set(need_critic_indices) if need_critic_indices is not None else None
+        obs_list: List[np.ndarray] = []
+        cobs_list: List[np.ndarray] = []
+        zero_a = None
+        zero_c = None
+        for i, p in enumerate(self.players):
+            need_o = (obs_set is None) or (i in obs_set)
+            need_c = (crit_set is None) or (i in crit_set)
+            if need_o or need_c:
+                ao = self.get_obs(p)
+            else:
+                if zero_a is None:
+                    zero_a = np.zeros(self.actor_obs_dim, dtype=np.float32)
+                ao = zero_a
+            obs_list.append(ao)
+            if need_c:
+                cobs_list.append(self.get_critic_obs(p, precomputed_actor_obs=ao))
+            else:
+                if zero_c is None:
+                    zero_c = np.zeros(self.critic_obs_dim, dtype=np.float32)
+                cobs_list.append(zero_c)
+        return obs_list, cobs_list
 
     # --------------------------------------------------------------------------
     # LEGAL ACTION & TARGET MASKS (100% STRICT AQW RULES)
@@ -1073,7 +1123,10 @@ class BludrutTeamEnv:
     # STEP EXECUTION
     # --------------------------------------------------------------------------
     def step(
-        self, actions: Sequence[RawTeamAction]
+        self,
+        actions: Sequence[RawTeamAction],
+        need_obs_indices: Optional[Sequence[int]] = None,
+        need_critic_indices: Optional[Sequence[int]] = None,
     ) -> Tuple[List[np.ndarray], List[np.ndarray], List[float], bool, dict]:
         assert len(actions) == self.n_agents
         acts = [parse_team_action(a) for a in actions]
@@ -1084,25 +1137,34 @@ class BludrutTeamEnv:
         if is_regen_tick:
             self.regen_timer = 0.0
 
+        doors_active = not (self.arena_colosseum and not self.colosseum_doors)
         prev_state = []
         for p in self.players:
-            ne = self._nearest_alive_enemy(p)
-            p_goal = ne.cell if ne is not None else "Crosslower"
-            p_hops = CELL_GRAPH_DIST.get((p.cell, p_goal), 9)
-            p_door = self._best_door_to_goal(p, p_goal) if p.cell != p_goal else None
-            if p_door is not None:
-                ddx, ddy = self._door_rel_vec(p, p_door)
-                p_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+            if doors_active and p.is_active_in_match and p.is_alive:
+                ne = self._nearest_alive_enemy(p)
+                p_goal = ne.cell if ne is not None else "Crosslower"
+                p_hops = CELL_GRAPH_DIST.get((p.cell, p_goal), 9)
+                p_door = self._best_door_to_goal(p, p_goal) if p.cell != p_goal else None
+                if p_door is not None:
+                    ddx, ddy = self._door_rel_vec(p, p_door)
+                    p_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+                else:
+                    p_door_dist = 0.0
+                ally = self._active_alive_ally(p)
+                ally_goal = ally.cell if ally is not None else p.cell
+                ally_hops = CELL_GRAPH_DIST.get((p.cell, ally_goal), 0) if ally is not None else 0
+                ally_door = self._best_door_to_goal(p, ally_goal) if (ally is not None and p.cell != ally_goal) else None
+                if ally_door is not None:
+                    adx, ady = self._door_rel_vec(p, ally_door)
+                    ally_door_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
+                else:
+                    ally_door_dist = 0.0
             else:
+                p_goal = p.cell
+                p_hops = 0
                 p_door_dist = 0.0
-            ally = self._active_alive_ally(p)
-            ally_goal = ally.cell if ally is not None else p.cell
-            ally_hops = CELL_GRAPH_DIST.get((p.cell, ally_goal), 0) if ally is not None else 0
-            ally_door = self._best_door_to_goal(p, ally_goal) if (ally is not None and p.cell != ally_goal) else None
-            if ally_door is not None:
-                adx, ady = self._door_rel_vec(p, ally_door)
-                ally_door_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
-            else:
+                ally_goal = p.cell
+                ally_hops = 0
                 ally_door_dist = 0.0
             prev_state.append({
                 "hp": p.hp, "cell": p.cell, "x": p.x, "y": p.y, "alive": p.is_alive,
@@ -1114,15 +1176,16 @@ class BludrutTeamEnv:
         for p in self.players:
             p.clear_step_stats()
             self._tick_entity_status(p, is_regen_tick)
-        for npc in self.npcs.values():
-            self._tick_entity_status(npc, is_regen_tick)
+        if not self.arena_colosseum:
+            for npc in self.npcs.values():
+                self._tick_entity_status(npc, is_regen_tick)
 
         # 2. Movement Phase (exact SWF Plate_28 + isSolid physics) + EMA Velocity update
         for i, (p, act) in enumerate(zip(self.players, acts)):
             self._process_movement(p, act)
             if p.is_active_in_match and p.is_alive and p.cell == prev_state[i]["cell"]:
-                inst_vx = float(np.clip((p.x - prev_state[i]["x"]) / self.DT, -650.0, 650.0))
-                inst_vy = float(np.clip((p.y - prev_state[i]["y"]) / self.DT, -650.0, 650.0))
+                inst_vx = _clamp((p.x - prev_state[i]["x"]) / self.DT, -650.0, 650.0)
+                inst_vy = _clamp((p.y - prev_state[i]["y"]) / self.DT, -650.0, 650.0)
                 p.vx = 0.5 * p.vx + 0.5 * inst_vx
                 p.vy = 0.5 * p.vy + 0.5 * inst_vy
             else:
@@ -1273,7 +1336,8 @@ class BludrutTeamEnv:
             "blue_classes": [p.role_name for p in self.players[:self.team_size] if p.is_active_in_match],
             "red_classes": [p.role_name for p in self.players[self.team_size:] if p.is_active_in_match],
         }
-        return self.get_all_obs(), self.get_all_critic_obs(), rewards, done, info
+        obs_out, cobs_out = self.get_all_obs_and_critic(need_obs_indices, need_critic_indices)
+        return obs_out, cobs_out, rewards, done, info
 
     # --------------------------------------------------------------------------
     # TICK STATUS, HoTs, DoTs & RESPAWN
@@ -1394,8 +1458,8 @@ class BludrutTeamEnv:
                     or (ent.x >= FLOOR_X_MAX - 4.0 and ux > 0.15)
                 ):
                     ent.scraped_boundary = True
-            target_x = float(np.clip(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX))
-            target_y = float(np.clip(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX))
+            target_x = _clamp(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX)
+            target_y = _clamp(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX)
             if math.hypot(target_x - ent.x, target_y - ent.y) < 1e-4:
                 ent.is_moving = False
                 ent.move_speed = 0.0
@@ -1468,8 +1532,8 @@ class BludrutTeamEnv:
                         self.npc_atk_cd[m_id] = 0.0
                 return
 
-        ent.x = float(np.clip(next_x, FLOOR_X_MIN, FLOOR_X_MAX))
-        ent.y = float(np.clip(next_y, FLOOR_Y_MIN, FLOOR_Y_MAX))
+        ent.x = _clamp(next_x, FLOOR_X_MIN, FLOOR_X_MAX)
+        ent.y = _clamp(next_y, FLOOR_Y_MIN, FLOOR_Y_MAX)
         if dist <= ent.move_speed + 1e-4:
             ent.is_moving = False
             ent.move_speed = 0.0
@@ -1739,7 +1803,7 @@ class BludrutTeamEnv:
                 is_dodge = False
                 is_crit = False if skill.dsrc == "cMPm" else (self.rng.random() < atk.crit_rate)
             else:
-                eff_dodge = float(np.clip(tgt.dodge_rate - atk.hit_rate, 0.0, 0.86))
+                eff_dodge = _clamp(tgt.dodge_rate - atk.hit_rate, 0.0, 0.86)
                 is_dodge = self.rng.random() < eff_dodge
                 is_crit = (not is_dodge) and (self.rng.random() < atk.crit_rate)
 
@@ -1892,10 +1956,10 @@ class BludrutTeamEnv:
         if not me.is_alive:
             return r_kill
 
-        # EHP + Support Trade (calibrated 4.0x scale for crisp 30-30/0-60 combat credit: dmg, heal, HoT, shield)
+        # EHP + Support Trade (slight 1.12x offensive tie-breaker breaks risk-averse passivity without restricting legal kiting!)
         norm_hp = max(1.0, me.max_hp)
         r_ehp = (
-            (me.step_dmg_dealt - me.step_dmg_taken) / norm_hp * 4.0
+            (1.12 * me.step_dmg_dealt - me.step_dmg_taken) / norm_hp * 4.0
             + (me.step_ally_heal_done + 0.7 * me.step_ally_shield_done + 0.8 * me.step_self_heal_done) / norm_hp * 4.0
         )
 
@@ -1986,7 +2050,7 @@ class BludrutTeamEnv:
                     if cur_a_door is not None:
                         adx, ady = self._door_rel_vec(me, cur_a_door)
                         cur_a_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
-                        r_nav += 0.0040 * float(np.clip(prev_ally_door_dist - cur_a_dist, -60.0, 60.0))
+                        r_nav += 0.0040 * _clamp(prev_ally_door_dist - cur_a_dist, -60.0, 60.0)
             elif (not is_front_waiting) and (not is_ooc_heal) and (not holding_mid):
                 if me.cell != prev_cell and prev_opp_hops > 0:
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
@@ -1999,7 +2063,7 @@ class BludrutTeamEnv:
                     if cur_door is not None:
                         ddx, ddy = self._door_rel_vec(me, cur_door)
                         cur_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
-                        progress_px = float(np.clip(prev_door_dist - cur_door_dist, -60.0, 60.0))
+                        progress_px = _clamp(prev_door_dist - cur_door_dist, -60.0, 60.0)
                         r_nav += 0.0040 * progress_px
 
         return r_kill + r_ehp + r_reg + r_idle + r_wall + r_nav

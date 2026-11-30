@@ -21,21 +21,22 @@ STAGE_DIR="sim/.kaggle_stage_2v2"
 STAGE=1
 UPDATES=800
 ENVS=24
-ROLLOUT_STEPS=128
-CHUNK_LEN=16
+ROLLOUT_STEPS=256
+CHUNK_LEN=64
 EMBED_DIM=96
 HIDDEN_DIM=192
 PROB_1V1="0.30"
-KILLS=3
-LR="4e-4"
+WEAPON_RNG="stable"
+KILLS=1
+LR="3e-4"
 GAMMA="0.995"
 ENT_COEF="0.010"
-SELFPLAY_PROB="0.35"
-SELFPLAY_WARMUP=120
+SELFPLAY_PROB="0.50"
+SELFPLAY_WARMUP=100
 EVAL_INTERVAL=40
 EVAL_EPS=4
 SEED=42
-OUTPUT_NAME="mappo_v3_stage1"
+OUTPUT_NAME="mappo_v4_stage1"
 WARMSTART_FILE=""
 RESET_DOOR_WEIGHTS=0
 ENABLE_GPU="true"
@@ -52,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --embed-dim) EMBED_DIM="$2"; shift 2 ;;
     --hidden-dim) HIDDEN_DIM="$2"; shift 2 ;;
     --prob-1v1) PROB_1V1="$2"; shift 2 ;;
+    --weapon-rng) WEAPON_RNG="$2"; shift 2 ;;
     --kills) KILLS="$2"; shift 2 ;;
     --lr) LR="$2"; shift 2 ;;
     --gamma) GAMMA="$2"; shift 2 ;;
@@ -109,6 +111,7 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --embed-dim "$EMBED_DIM" \
     --hidden-dim "$HIDDEN_DIM" \
     --prob-1v1 "$PROB_1V1" \
+    --weapon-rng "$WEAPON_RNG" \
     --num-updates "$UPDATES" \
     --target-kills "$KILLS" \
     --lr "$LR" \
@@ -154,7 +157,7 @@ EOF
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
   "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
-  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" << 'PYEOF'
+  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" << 'PYEOF'
 import base64
 import io
 import pathlib
@@ -165,7 +168,7 @@ import torch
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
     lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
-    embed_dim, hidden_dim, prob_1v1
+    embed_dim, hidden_dim, prob_1v1, weapon_rng
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -237,6 +240,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 
 BASE_WEIGHTS_B64 = """{ws_b64}"""
@@ -279,6 +283,7 @@ if __name__ == "__main__":
         "--embed-dim", "{embed_dim}",
         "--hidden-dim", "{hidden_dim}",
         "--prob-1v1", "{prob_1v1}",
+        "--weapon-rng", "{weapon_rng}",
         "--num-updates", "{updates}",
         "--target-kills", "{kills}",
         "--lr", "{lr}",

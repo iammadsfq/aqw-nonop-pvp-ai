@@ -1,7 +1,7 @@
 /**
  * @file nn_inference_2v2.ts
- * @description Pure TypeScript Entity-Pointer MAPPO Inference Engine for 2v2 (and 3v3-ready) Bludrut Brawl.
- * Zero NPM dependencies — decodes float32 base64 weights natively and runs 1:1 with sim/train_mappo_2v2.py.
+ * @description Pure TypeScript Unified Reactive PvP Inference Engine (v3 & v4 Transformer + Discrete Cartesian).
+ * Zero NPM dependencies — decodes float32 base64 weights natively and runs bit-exact 1:1 with sim/train_mappo_2v2.py.
  */
 import { ROOM_DOORS, WALK_BOUNDS } from "../config/constants";
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
@@ -19,11 +19,22 @@ import {
 } from "./weights_2v2";
 import type { AtomicCombatAction, AtomicMovementType, CombatDecision } from "../state/types";
 
+// Legacy v3 polar tables (kept for backward compatibility while old weights load)
 const NUM_MOVE_DIRS = 16;
 const MOVE_DIST_PX_V2 = [90.0, 180.0, 320.0, 480.0];
 const MOVE_DIST_PX_V3 = [40.0, 100.0, 200.0, 340.0, 480.0];
 const DIR_DX = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.cos((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
 const DIR_DY = Array.from({ length: NUM_MOVE_DIRS }, (_, k) => Math.sin((2.0 * Math.PI * k) / NUM_MOVE_DIRS));
+
+// v4 Discrete Cartesian Autoregressive Tables (1:1 with sim/train_mappo_2v2.py)
+const MOVE_DX_PX_V4 = [-420.0, -240.0, -120.0, -45.0, 0.0, 45.0, 120.0, 240.0, 420.0];
+const MOVE_DY_PX_V4 = [-160.0, -80.0, -40.0, -18.0, 0.0, 18.0, 40.0, 80.0, 160.0];
+const NUM_DX_BINS = MOVE_DX_PX_V4.length; // 9 (zero index = 4)
+const NUM_DY_BINS = MOVE_DY_PX_V4.length; // 9 (zero index = 4)
+const ZERO_DX_IDX = 4;
+const ZERO_DY_IDX = 4;
+const TF_NUM_HEADS = 4;
+const TF_NUM_LAYERS = 2;
 
 interface SkillRule {
   tgt: "h" | "f" | "s";
@@ -71,7 +82,6 @@ const CLASS_SKILL_RULES: Record<number, [SkillRule, SkillRule, SkillRule, SkillR
   ],
 };
 
-// Pure-JS Base64 decoder -> Float32Array (works in Turu, QuickJS, Bun, Node)
 function decodeBase64ToFloat32(b64: string): Float32Array {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const lut = new Uint8Array(256);
@@ -156,8 +166,117 @@ function tanhVec(x: ArrayLike<number>): Float32Array<any> {
   return out;
 }
 
+function siluVec(x: ArrayLike<number>): Float32Array<any> {
+  const out = new Float32Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    const v = x[i]!;
+    out[i] = v / (1.0 + Math.exp(-v));
+  }
+  return out;
+}
+
 function sigmoid(v: number): number {
   return 1.0 / (1.0 + Math.exp(-v));
+}
+
+function runTransformerBlock(
+  tokens: Float32Array<any>[],
+  validMask: boolean[],
+  w: Record<string, { data: Float32Array; shape: number[] }>,
+  prefix: string,
+  embedDim: number,
+  numHeads: number
+): Float32Array<any>[] {
+  const nTok = tokens.length;
+  const headDim = Math.floor(embedDim / numHeads);
+  const invSqrtD = 1.0 / Math.sqrt(headDim);
+  const ln1W = w[`${prefix}.ln1.weight`]!.data;
+  const ln1B = w[`${prefix}.ln1.bias`]!.data;
+  const qkvW = w[`${prefix}.qkv.weight`]!;
+  const qkvB = w[`${prefix}.qkv.bias`]!.data;
+  const outW = w[`${prefix}.out_proj.weight`]!;
+  const outB = w[`${prefix}.out_proj.bias`]!.data;
+  const ln2W = w[`${prefix}.ln2.weight`]!.data;
+  const ln2B = w[`${prefix}.ln2.bias`]!.data;
+  const ff1W = w[`${prefix}.ff1.weight`]!;
+  const ff1B = w[`${prefix}.ff1.bias`]!.data;
+  const ff2W = w[`${prefix}.ff2.weight`]!;
+  const ff2B = w[`${prefix}.ff2.bias`]!.data;
+
+  // 1. Pre-LN + QKV projections for all tokens
+  const qkvs: Float32Array<any>[] = new Array(nTok);
+  for (let i = 0; i < nTok; i++) {
+    const xn = layerNormFlat(tokens[i]!, ln1W, ln1B);
+    qkvs[i] = linearFlat(xn, qkvW.data, qkvW.shape, qkvB);
+  }
+
+  // 2. Masked Multi-Head Self-Attention (matches PyTorch qkv.view(..., 3, H, D) 1:1)
+  const attnOuts: Float32Array<any>[] = new Array(nTok);
+  for (let i = 0; i < nTok; i++) {
+    const ctx = new Float32Array(embedDim);
+    for (let h = 0; h < numHeads; h++) {
+      const qOff = h * headDim;
+      const kOff = embedDim + h * headDim;
+      const vOff = 2 * embedDim + h * headDim;
+      const scores = new Float32Array(nTok);
+      let maxSc = -Infinity;
+      for (let j = 0; j < nTok; j++) {
+        if (!validMask[j]) {
+          scores[j] = -1e9;
+          continue;
+        }
+        let dot = 0.0;
+        const qi = qkvs[i]!;
+        const kj = qkvs[j]!;
+        for (let d = 0; d < headDim; d++) dot += qi[qOff + d]! * kj[kOff + d]!;
+        const sc = dot * invSqrtD;
+        scores[j] = sc;
+        if (sc > maxSc) maxSc = sc;
+      }
+      let expSum = 0.0;
+      const weights = new Float32Array(nTok);
+      for (let j = 0; j < nTok; j++) {
+        if (validMask[j]) {
+          const ex = Math.exp(scores[j]! - maxSc);
+          weights[j] = ex;
+          expSum += ex;
+        }
+      }
+      if (expSum > 0) {
+        for (let j = 0; j < nTok; j++) {
+          const wj = weights[j]! / expSum;
+          if (wj > 0) {
+            const vj = qkvs[j]!;
+            for (let d = 0; d < headDim; d++) {
+              ctx[qOff + d] = ctx[qOff + d]! + wj * vj[vOff + d]!;
+            }
+          }
+        }
+      }
+    }
+    const proj = linearFlat(ctx, outW.data, outW.shape, outB);
+    const res1 = new Float32Array(embedDim);
+    const orig = tokens[i]!;
+    for (let d = 0; d < embedDim; d++) res1[d] = orig[d]! + proj[d]!;
+    attnOuts[i] = res1;
+  }
+
+  // 3. Pre-LN + SiLU FFN + Residual + Valid Mask
+  const nextTokens: Float32Array<any>[] = new Array(nTok);
+  for (let i = 0; i < nTok; i++) {
+    const r1 = attnOuts[i]!;
+    if (!validMask[i]) {
+      nextTokens[i] = new Float32Array(embedDim);
+      continue;
+    }
+    const xn2 = layerNormFlat(r1, ln2W, ln2B);
+    const ff1 = siluVec(linearFlat(xn2, ff1W.data, ff1W.shape, ff1B));
+    const ff2 = linearFlat(ff1, ff2W.data, ff2W.shape, ff2B);
+    const out = new Float32Array(embedDim);
+    for (let d = 0; d < embedDim; d++) out[d] = r1[d]! + ff2[d]!;
+    nextTokens[i] = out;
+  }
+  return nextTokens;
 }
 
 function argmaxOrSample(logits: ArrayLike<number>, temperature: number): number {
@@ -244,6 +363,7 @@ export function inferTeam2v2Decision(
 ): CombatDecision {
   const w = loadTeamWeights().tensors;
   const get = (k: string) => w[k]!;
+  const isV4 = Boolean(w["tf_blocks.0.qkv.weight"]);
   const hasEnemyAttn = Boolean(w["enemy_attn_q.weight"]);
 
   const self = tracker.getSelf();
@@ -251,13 +371,11 @@ export function inferTeam2v2Decision(
     tracker, selfClassName, skillsReady, inCombat, outOfCombatTimer, skillsCdFracs
   );
 
-  // Determine runtime obs dims from loaded weight matrix so v2 weights keep working until v3 is exported
   const wSelfIn = get("self_encoder.0.weight").shape[1]!;
   const wEntIn = get("entity_encoder.0.weight").shape[1]!;
-  const isV3Weights = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
+  const isV3OrV4Obs = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
 
-  // Backward-compatible adapter if old v2 weights (33/22) are temporarily loaded before v3 training finishes
-  const selfObsSlice = isV3Weights
+  const selfObsSlice = isV3OrV4Obs
     ? obs.subarray(0, TEAM_SELF_OBS_DIM)
     : (() => {
         const legacy = new Float32Array(33);
@@ -267,25 +385,23 @@ export function inferTeam2v2Decision(
         return legacy;
       })();
 
-  // 1. Self Encoder (43 -> E)
+  // 1. Self & Entity Encoders (v4 uses SiLU; v3 uses Tanh)
   let selfFeat = linearFlat(selfObsSlice, get("self_encoder.0.weight").data, get("self_encoder.0.weight").shape, get("self_encoder.0.bias").data);
   selfFeat = layerNormFlat(selfFeat, get("self_encoder.1.weight").data, get("self_encoder.1.bias").data);
-  selfFeat = tanhVec(selfFeat);
+  selfFeat = isV4 ? siluVec(selfFeat) : tanhVec(selfFeat);
 
-  // 2. Shared Entity Encoder + Masked Ally Pool + Query-Attention Enemy Pool (v3)
   const nEnt = Math.floor((obs.length - TEAM_SELF_OBS_DIM) / TEAM_ENT_OBS_DIM);
   const entEmbs: Float32Array<any>[] = [];
-  const allyPool = new Float32Array(TEAM_EMBED_DIM);
-  const enemyPool = new Float32Array(TEAM_EMBED_DIM);
-  let allySum = 0.0;
-  let enemySum = 0.0;
-  const enemyMaskW: number[] = [];
+  const entValidArr: number[] = [];
+  const entAllyArr: number[] = [];
 
   for (let e = 0; e < nEnt; e++) {
     const off = TEAM_SELF_OBS_DIM + e * TEAM_ENT_OBS_DIM;
     const isValid = Math.min(1.0, Math.max(0.0, obs[off]!));
     const isAlly = Math.min(1.0, Math.max(0.0, obs[off + 2]!));
-    const entSlice = isV3Weights
+    entValidArr.push(isValid);
+    entAllyArr.push(isAlly);
+    const entSlice = isV3OrV4Obs
       ? obs.subarray(off, off + TEAM_ENT_OBS_DIM)
       : (() => {
           const legacy = new Float32Array(22);
@@ -296,80 +412,120 @@ export function inferTeam2v2Decision(
         })();
     let emb = linearFlat(entSlice, get("entity_encoder.0.weight").data, get("entity_encoder.0.weight").shape, get("entity_encoder.0.bias").data);
     emb = layerNormFlat(emb, get("entity_encoder.1.weight").data, get("entity_encoder.1.bias").data);
-    emb = tanhVec(emb);
+    emb = isV4 ? siluVec(emb) : tanhVec(emb);
     entEmbs.push(emb);
-    const aw = isValid * isAlly;
-    const ew = isValid * (1.0 - isAlly);
-    enemyMaskW.push(ew);
-    if (aw > 0) {
-      for (let j = 0; j < TEAM_EMBED_DIM; j++) allyPool[j] = allyPool[j]! + emb[j]! * aw;
-      allySum += aw;
-    }
-    if (!hasEnemyAttn && ew > 0) {
-      for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * ew;
-      enemySum += ew;
-    }
-  }
-  const aDen = Math.max(1.0, allySum);
-  for (let j = 0; j < TEAM_EMBED_DIM; j++) {
-    allyPool[j] = allyPool[j]! / aDen;
   }
 
-  if (hasEnemyAttn) {
-    // Query Attention Pooling over valid enemy slots (matches Python 1:1)
-    const eq = linearFlat(selfFeat, get("enemy_attn_q.weight").data, get("enemy_attn_q.weight").shape, get("enemy_attn_q.bias").data);
-    const invSqrtE = 1.0 / Math.sqrt(TEAM_EMBED_DIM);
-    const scores = new Float32Array(nEnt);
-    let maxScore = -Infinity;
-    let validEnemies = 0;
+  let selfCtx: Float32Array<any> = selfFeat;
+  const allyPool = new Float32Array(TEAM_EMBED_DIM);
+  const enemyPool = new Float32Array(TEAM_EMBED_DIM);
+  let candEmbs: Float32Array<any>[] = [selfFeat, ...entEmbs];
+
+  if (isV4) {
+    // 2a. v4: 2-Layer Entity Self-Attention Transformer over [Self, Ally0, Enemy0, Enemy1]
+    let tokens: Float32Array<any>[] = [selfFeat, ...entEmbs];
+    const validMask: boolean[] = [true, ...entValidArr.map((v) => v > 0.5)];
+    for (let li = 0; li < TF_NUM_LAYERS; li++) {
+      tokens = runTransformerBlock(tokens, validMask, w, `tf_blocks.${li}`, TEAM_EMBED_DIM, TF_NUM_HEADS);
+    }
+    candEmbs = tokens;
+    selfCtx = tokens[0]!;
+    let allySum = 0.0;
+    let enemySum = 0.0;
     for (let e = 0; e < nEnt; e++) {
-      if ((enemyMaskW[e] ?? 0) > 0.5) {
-        const ek = linearFlat(entEmbs[e]!, get("enemy_attn_k.weight").data, get("enemy_attn_k.weight").shape, get("enemy_attn_k.bias").data);
-        let dot = 0.0;
-        for (let j = 0; j < TEAM_EMBED_DIM; j++) dot += eq[j]! * ek[j]!;
-        const sc = dot * invSqrtE;
-        scores[e] = sc;
-        if (sc > maxScore) maxScore = sc;
-        validEnemies++;
-      } else {
-        scores[e] = -1e9;
+      const aw = entValidArr[e]! * entAllyArr[e]!;
+      const ew = entValidArr[e]! * (1.0 - entAllyArr[e]!);
+      const tEmb = tokens[1 + e]!;
+      if (aw > 0) {
+        for (let j = 0; j < TEAM_EMBED_DIM; j++) allyPool[j] = allyPool[j]! + tEmb[j]! * aw;
+        allySum += aw;
+      }
+      if (ew > 0) {
+        for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + tEmb[j]! * ew;
+        enemySum += ew;
       }
     }
-    if (validEnemies > 0) {
-      let expSum = 0.0;
-      const exps = new Float32Array(nEnt);
+    const aDen = Math.max(1.0, allySum);
+    const eDen = Math.max(1.0, enemySum);
+    for (let j = 0; j < TEAM_EMBED_DIM; j++) {
+      allyPool[j] = allyPool[j]! / aDen;
+      enemyPool[j] = enemyPool[j]! / eDen;
+    }
+  } else {
+    // 2b. Legacy v3: Masked Ally Pool + Query-Attention Enemy Pool
+    let allySum = 0.0;
+    let enemySum = 0.0;
+    const enemyMaskW: number[] = [];
+    for (let e = 0; e < nEnt; e++) {
+      const aw = entValidArr[e]! * entAllyArr[e]!;
+      const ew = entValidArr[e]! * (1.0 - entAllyArr[e]!);
+      enemyMaskW.push(ew);
+      const emb = entEmbs[e]!;
+      if (aw > 0) {
+        for (let j = 0; j < TEAM_EMBED_DIM; j++) allyPool[j] = allyPool[j]! + emb[j]! * aw;
+        allySum += aw;
+      }
+      if (!hasEnemyAttn && ew > 0) {
+        for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * ew;
+        enemySum += ew;
+      }
+    }
+    const aDen = Math.max(1.0, allySum);
+    for (let j = 0; j < TEAM_EMBED_DIM; j++) allyPool[j] = allyPool[j]! / aDen;
+
+    if (hasEnemyAttn) {
+      const eq = linearFlat(selfFeat, get("enemy_attn_q.weight").data, get("enemy_attn_q.weight").shape, get("enemy_attn_q.bias").data);
+      const invSqrtE = 1.0 / Math.sqrt(TEAM_EMBED_DIM);
+      const scores = new Float32Array(nEnt);
+      let maxScore = -Infinity;
+      let validEnemies = 0;
       for (let e = 0; e < nEnt; e++) {
         if ((enemyMaskW[e] ?? 0) > 0.5) {
-          const ex = Math.exp(scores[e]! - maxScore);
-          exps[e] = ex;
-          expSum += ex;
+          const ek = linearFlat(entEmbs[e]!, get("enemy_attn_k.weight").data, get("enemy_attn_k.weight").shape, get("enemy_attn_k.bias").data);
+          let dot = 0.0;
+          for (let j = 0; j < TEAM_EMBED_DIM; j++) dot += eq[j]! * ek[j]!;
+          const sc = dot * invSqrtE;
+          scores[e] = sc;
+          if (sc > maxScore) maxScore = sc;
+          validEnemies++;
+        } else {
+          scores[e] = -1e9;
         }
       }
-      if (expSum > 0) {
+      if (validEnemies > 0) {
+        let expSum = 0.0;
+        const exps = new Float32Array(nEnt);
         for (let e = 0; e < nEnt; e++) {
-          const wAttn = exps[e]! / expSum;
-          if (wAttn > 0) {
-            const emb = entEmbs[e]!;
-            for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * wAttn;
+          if ((enemyMaskW[e] ?? 0) > 0.5) {
+            const ex = Math.exp(scores[e]! - maxScore);
+            exps[e] = ex;
+            expSum += ex;
+          }
+        }
+        if (expSum > 0) {
+          for (let e = 0; e < nEnt; e++) {
+            const wAttn = exps[e]! / expSum;
+            if (wAttn > 0) {
+              const emb = entEmbs[e]!;
+              for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! + emb[j]! * wAttn;
+            }
           }
         }
       }
-    }
-  } else {
-    const eDen = Math.max(1.0, enemySum);
-    for (let j = 0; j < TEAM_EMBED_DIM; j++) {
-      enemyPool[j] = enemyPool[j]! / eDen;
+    } else {
+      const eDen = Math.max(1.0, enemySum);
+      for (let j = 0; j < TEAM_EMBED_DIM; j++) enemyPool[j] = enemyPool[j]! / eDen;
     }
   }
 
   // 3. Fusion (3E -> H) + GRU(H, H) + Residual Skip (2H)
   const fusionIn = new Float32Array(TEAM_EMBED_DIM * 3);
-  fusionIn.set(selfFeat, 0);
+  fusionIn.set(selfCtx, 0);
   fusionIn.set(allyPool, TEAM_EMBED_DIM);
   fusionIn.set(enemyPool, TEAM_EMBED_DIM * 2);
   let fused = linearFlat(fusionIn, get("fusion.0.weight").data, get("fusion.0.weight").shape, get("fusion.0.bias").data);
   fused = layerNormFlat(fused, get("fusion.1.weight").data, get("fusion.1.bias").data);
-  fused = tanhVec(fused);
+  fused = isV4 ? siluVec(fused) : tanhVec(fused);
 
   const gi = linearFlat(fused, get("gru.weight_ih_l0").data, get("gru.weight_ih_l0").shape, get("gru.bias_ih_l0").data);
   const gh = linearFlat(hiddenState, get("gru.weight_hh_l0").data, get("gru.weight_hh_l0").shape, get("gru.bias_hh_l0").data);
@@ -386,10 +542,11 @@ export function inferTeam2v2Decision(
   headIn.set(fused, 0);
   headIn.set(hiddenState, TEAM_HIDDEN_DIM);
 
-  // 4. Legal Combat & Target Masks (v3 uses Per-Class combat_head [6*5, 2H] -> zero S2-collapse!)
+  // 4. Legal Combat & Target Masks (Per-Class combat_head [6*5, 2H])
   const cid = resolveClassId(selfClassName || self.className);
+  const roleId = cid === 1 || cid === 2 ? 1 : 0; // 0=Melee, 1=Ranged
   const rules = CLASS_SKILL_RULES[cid] ?? CLASS_SKILL_RULES[0]!;
-  const targets: (TrackedEntity | null)[] = [self, ...slots]; // [Self, Ally0, Enemy0, Enemy1]
+  const targets: (TrackedEntity | null)[] = [self, ...slots];
   const selfMp = self.mp_norm * 100.0;
   const cmc = self.stats.manaCostMult ?? 1.0;
 
@@ -441,7 +598,6 @@ export function inferTeam2v2Decision(
 
   // 5. Entity-Pointer Target Selection (bilinear dot product over [Self, Ally0, Enemy0, Enemy1])
   const qVec = linearFlat(headIn, get("target_query.weight").data, get("target_query.weight").shape, get("target_query.bias").data);
-  const candEmbs = [selfFeat, ...entEmbs];
   const tLogits = new Float32Array(candEmbs.length);
   const scale = 1.0 / Math.sqrt(TEAM_EMBED_DIM);
   for (let ti = 0; ti < candEmbs.length; ti++) {
@@ -479,15 +635,19 @@ export function inferTeam2v2Decision(
       lastHostileTargetName = rawChosenTarget.username.toLowerCase();
       effectiveTargetName = rawChosenTarget.username;
     } else if (chosenRule.tgt === "f" && rawChosenTarget && rawChosenTarget.isAlly && rawChosenTarget.username !== self.username) {
-      // Friendly heal/shield yang secara eksplisit menarget rekan setim (bukan diri sendiri)
       effectiveTargetName = rawChosenTarget.username;
     }
-    // Untuk tgt === "s" (self-buff seperti Prepared Strike / Thin Air) atau friendly ke diri sendiri,
-    // biarkan effectiveTargetName tetap stickyHostile agar Auto Attack terhadap musuh TIDAK terputus!
   }
 
-  // 6. Movement Heads (STAND/WALK/SPRINT + 16-dir + 4-dist)
-  const mLogits = linearFlat(headIn, get("move_head.weight").data, get("move_head.weight").shape, get("move_head.bias").data);
+  // 6. Movement Heads (v4: Role-Split Autoregressive Discrete Cartesian | v3: Polar)
+  const rawMLogits = linearFlat(headIn, get("move_head.weight").data, get("move_head.weight").shape, get("move_head.bias").data);
+  const mLogits = new Float32Array(3);
+  if (rawMLogits.length >= 6) {
+    const rOff = roleId * 3;
+    for (let k = 0; k < 3; k++) mLogits[k] = rawMLogits[rOff + k]!;
+  } else {
+    for (let k = 0; k < 3; k++) mLogits[k] = rawMLogits[k]!;
+  }
   if (self.sp_norm < 0.50) mLogits[2] = -1e9;
   if (self.isStunned || !self.alive) {
     mLogits[1] = -1e9;
@@ -503,15 +663,52 @@ export function inferTeam2v2Decision(
   let targetPad: string | undefined;
 
   if (chosenMove !== "STAND") {
-    const dirLogits = linearFlat(headIn, get("dir_head.weight").data, get("dir_head.weight").shape, get("dir_head.bias").data);
-    const distLogits = linearFlat(headIn, get("dist_head.weight").data, get("dist_head.weight").shape, get("dist_head.bias").data);
-    const dirIdx = argmaxOrSample(dirLogits, temperature);
-    const distIdx = argmaxOrSample(distLogits, temperature);
-    const distTable = distLogits.length >= 5 ? MOVE_DIST_PX_V3 : MOVE_DIST_PX_V2;
-    let dispPx = distTable[distIdx] ?? 120.0;
-    if (chosenMove === "SPRINT") dispPx = Math.max(120.0, dispPx);
-    targetX = Math.round(Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, self.x + DIR_DX[dirIdx]! * dispPx)));
-    targetY = Math.round(Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, self.y + DIR_DY[dirIdx]! * dispPx)));
+    let dispX = 0.0;
+    let dispY = 0.0;
+    if (isV4 && w["dx_head.weight"] && w["dy_head.weight"]) {
+      const dxIn = new Float32Array(headIn.length + 3);
+      dxIn.set(headIn, 0);
+      dxIn[headIn.length + moveIdx] = 1.0;
+      const rawDx = linearFlat(dxIn, get("dx_head.weight").data, get("dx_head.weight").shape, get("dx_head.bias").data);
+      const dxLogits = new Float32Array(NUM_DX_BINS);
+      const dxOff = roleId * NUM_DX_BINS;
+      for (let k = 0; k < NUM_DX_BINS; k++) dxLogits[k] = rawDx[dxOff + k]!;
+      const dxIdx = argmaxOrSample(dxLogits, temperature);
+
+      const dyIn = new Float32Array(headIn.length + 3 + NUM_DX_BINS);
+      dyIn.set(dxIn, 0);
+      dyIn[headIn.length + 3 + dxIdx] = 1.0;
+      const rawDy = linearFlat(dyIn, get("dy_head.weight").data, get("dy_head.weight").shape, get("dy_head.bias").data);
+      const dyLogits = new Float32Array(NUM_DY_BINS);
+      const dyOff = roleId * NUM_DY_BINS;
+      for (let k = 0; k < NUM_DY_BINS; k++) dyLogits[k] = rawDy[dyOff + k]!;
+      if (dxIdx === ZERO_DX_IDX) dyLogits[ZERO_DY_IDX] = -1e9;
+      const dyIdx = argmaxOrSample(dyLogits, temperature);
+
+      dispX = MOVE_DX_PX_V4[dxIdx] ?? 0.0;
+      dispY = MOVE_DY_PX_V4[dyIdx] ?? 0.0;
+      if (chosenMove === "SPRINT") {
+        const d = Math.hypot(dispX, dispY);
+        if (d > 1e-4 && d < 120.0) {
+          const sc = 120.0 / d;
+          dispX *= sc;
+          dispY *= sc;
+        }
+      }
+    } else {
+      const dirLogits = linearFlat(headIn, get("dir_head.weight").data, get("dir_head.weight").shape, get("dir_head.bias").data);
+      const distLogits = linearFlat(headIn, get("dist_head.weight").data, get("dist_head.weight").shape, get("dist_head.bias").data);
+      const dirIdx = argmaxOrSample(dirLogits, temperature);
+      const distIdx = argmaxOrSample(distLogits, temperature);
+      const distTable = distLogits.length >= 5 ? MOVE_DIST_PX_V3 : MOVE_DIST_PX_V2;
+      let dispPx = distTable[distIdx] ?? 120.0;
+      if (chosenMove === "SPRINT") dispPx = Math.max(120.0, dispPx);
+      dispX = DIR_DX[dirIdx]! * dispPx;
+      dispY = DIR_DY[dirIdx]! * dispPx;
+    }
+
+    targetX = Math.round(Math.min(WALK_BOUNDS.xMax, Math.max(WALK_BOUNDS.xMin, self.x + dispX)));
+    targetY = Math.round(Math.min(WALK_BOUNDS.yMax, Math.max(WALK_BOUNDS.yMin, self.y + dispY)));
     for (const door of ROOM_DOORS[self.cell] ?? []) {
       if (segIntersectsDoor(self.x, self.y, targetX, targetY, door)) {
         targetCell = door.targetCell;
@@ -525,6 +722,6 @@ export function inferTeam2v2Decision(
     combatAction: chosenCombat,
     movement: { type: chosenMove, targetX, targetY, targetCell, targetPad },
     targetName: effectiveTargetName,
-    reason: `[MAPPO 2v2] ${chosenCombat}${effectiveTargetName ? `->${effectiveTargetName}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
+    reason: `[MAPPO v4] ${chosenCombat}${effectiveTargetName ? `->${effectiveTargetName}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
   };
 }
