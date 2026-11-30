@@ -2005,11 +2005,11 @@ class BludrutTeamEnv:
             )
             if is_lagging_ally:
                 if (not in_engage) and (not is_ooc_heal) and me_disp < 2.0:
-                    r_idle = -0.025
+                    r_idle = -0.045
             elif is_front_waiting:
                 r_idle = 0.0
             elif (not in_engage) and (not is_ooc_heal) and (not holding_mid) and me_disp < 2.0:
-                r_idle = -0.015
+                r_idle = -0.045
 
             # Anti-micro-wiggle stall guard: melee same-room with enemy refusing to close in or exit for >3s
             if me.cell == nearest_e.cell and (not me.profile.is_ranged) and (not in_engage) and (not is_ooc_heal) and me.step_dmg_dealt <= 0.0:
