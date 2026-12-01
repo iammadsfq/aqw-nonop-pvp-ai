@@ -608,7 +608,15 @@ def select_sparring_team_action(
             b1_cell = "Morale0A" if me.team == 0 else "Morale1A"
             if me.cell == b1_cell and al_h > my_h and env.round_stall_timer < 18.0:
                 return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
-        door = env._best_door_to_goal(me, focus_enemy.cell)
+        # Authentic Non-OP PvP: team holding Mid (Crosslower) holds Mid instead of chasing into enemy B1/B2/B3,
+        # forcing the staging team to cross doors & regroup cleanly! (Push after 22s to prevent stalemate.)
+        if me.cell == "Crosslower" and env.round_stall_timer < 22.0:
+            if abs(me.x - 488.0) > 140.0 or abs(me.y - 385.0) > 55.0:
+                tx, ty = _vec_to_dir_dist(488.0 - me.x, 385.0 - me.y)
+                return TeamActionSpec(combat_act, target_act, 1, tx, ty)
+            return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
+        goal_cell = "Crosslower" if (env.round_stall_timer < 22.0 and focus_enemy.cell != me.cell) else focus_enemy.cell
+        door = env._best_door_to_goal(me, goal_cell)
         if door is not None:
             dx_n, dy_n = env._door_rel_vec(me, door)
             tx, ty = _vec_to_dir_dist(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT)
@@ -979,9 +987,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
 
     if args.reset_door_weights:
         with torch.no_grad():
-            nn.init.normal_(policy.self_encoder[0].weight[:, 17:25], mean=0.0, std=0.35)
-            nn.init.normal_(policy.self_encoder[0].weight[:, 34:37], mean=0.0, std=0.35)
-        print("[✓] Re-initialized self_encoder door columns [17:25, 34:37] (std=0.35)")
+            nn.init.normal_(policy.self_encoder[0].weight[:, 17:25], mean=0.0, std=0.15)
+            nn.init.normal_(policy.self_encoder[0].weight[:, 34:37], mean=0.0, std=0.15)
+        print("[✓] Re-initialized self_encoder door columns [17:25, 34:37] (std=0.15)")
 
     # 3x LR for sparse per-class combat_head
     combat_params = list(policy.combat_head.parameters())

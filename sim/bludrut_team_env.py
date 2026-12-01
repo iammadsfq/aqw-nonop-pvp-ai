@@ -2027,9 +2027,9 @@ class BludrutTeamEnv:
         r_wall = 0.0
         if me.attempted_move and me.cell == prev_cell and not me.is_stunned and not me.is_resting:
             if me_disp < 2.0 or me.hit_solid_wall:
-                r_wall = -0.050
+                r_wall = -0.060
             elif me.scraped_boundary:
-                r_wall = -0.035
+                r_wall = -0.040
 
         # Potential-Based Cross-Room Door Progress Shaping (zero effect when same-room with enemy!)
         r_nav = 0.0
@@ -2044,28 +2044,28 @@ class BludrutTeamEnv:
                 if me.cell != prev_cell and prev_ally_hops > 0:
                     new_a_hops = CELL_GRAPH_DIST.get((me.cell, prev_ally_goal), 9)
                     if new_a_hops < prev_ally_hops:
-                        r_nav += 0.55
+                        r_nav += 1.50
                     elif new_a_hops > prev_ally_hops:
-                        r_nav -= 0.55
+                        r_nav -= 1.50
                 elif me.cell == prev_cell and me.cell != prev_ally_goal and prev_ally_door_dist > 0.0:
                     cur_a_door = self._best_door_to_goal(me, prev_ally_goal)
                     if cur_a_door is not None:
                         adx, ady = self._door_rel_vec(me, cur_a_door)
                         cur_a_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
-                        r_nav += 0.0040 * _clamp(prev_ally_door_dist - cur_a_dist, -60.0, 60.0)
+                        r_nav += 0.010 * _clamp(prev_ally_door_dist - cur_a_dist, -60.0, 60.0)
             elif (not is_front_waiting) and (not is_ooc_heal) and (not holding_mid):
                 if me.cell != prev_cell and prev_opp_hops > 0:
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
                     if new_hops < prev_opp_hops:
-                        r_nav += 0.50
+                        r_nav += 1.50
                     elif new_hops > prev_opp_hops and me.hp > 0.65 * me.max_hp:
-                        r_nav -= 0.65
+                        r_nav -= 1.50
                 elif me.cell == prev_cell and me.cell != prev_opp_goal and prev_door_dist > 0.0:
                     cur_door = self._best_door_to_goal(me, prev_opp_goal)
                     if cur_door is not None:
                         ddx, ddy = self._door_rel_vec(me, cur_door)
                         cur_door_dist = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
                         progress_px = _clamp(prev_door_dist - cur_door_dist, -60.0, 60.0)
-                        r_nav += 0.0040 * progress_px
+                        r_nav += 0.010 * progress_px
 
         return r_kill + r_ehp + r_reg + r_idle + r_wall + r_nav
