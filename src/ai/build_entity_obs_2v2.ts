@@ -124,7 +124,13 @@ function doorRelVec(
     doorX = Math.min(door.xMax, Math.max(door.xMin, myX));
     doorY = 485.0;
   } else {
-    doorX = 0.5 * (door.xMin + door.xMax);
+    if (door.xMax >= 860.0 && door.yMax <= 310.0) {
+      doorX = 805.0;
+    } else if (door.xMin <= 120.0 && door.yMax <= 310.0) {
+      doorX = 175.0;
+    } else {
+      doorX = 0.5 * (door.xMin + door.xMax);
+    }
     doorY = 0.5 * (door.yMin + door.yMax);
     if (avoidCenterDoor) {
       if (door.targetCell !== "Captain0" && door.targetCell !== "Captain1" && door.targetCell !== "Crossupper") {
@@ -145,7 +151,7 @@ function doorRelVec(
             doorY = 390.0;
           }
         }
-        if (Math.abs(doorX - myX) > 220.0) {
+        if (Math.abs(doorX - myX) > 110.0) {
           doorY = Math.max(doorY, 355.0);
         }
       }

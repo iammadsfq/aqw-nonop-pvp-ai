@@ -757,7 +757,13 @@ class BludrutTeamEnv:
             door_x = _clamp(me.x, door.x_min, door.x_max)
             door_y = 485.0
         else:
-            door_x = 0.5 * (door.x_min + door.x_max)
+            # Aim at the solid-safe interior of left/right top doors (away from x=857.1 / x=127.3 isSolid corners)
+            if door.x_max >= 860.0 and door.y_max <= 310.0:
+                door_x = 805.0
+            elif door.x_min <= 120.0 and door.y_max <= 310.0:
+                door_x = 175.0
+            else:
+                door_x = 0.5 * (door.x_min + door.x_max)
             door_y = 0.5 * (door.y_min + door.y_max)
             if avoid_center_door:
                 if door.target_cell not in ("Captain0", "Captain1", "Crossupper"):
@@ -774,8 +780,9 @@ class BludrutTeamEnv:
                             door_y = 395.0
                         elif (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
                             door_y = 390.0
-                    # Jalur lantai tengah alami saat masih jauh secara horizontal (>220px), agar tidak merayap di y=255
-                    if abs(door_x - me.x) > 220.0:
+                    # Tetap di lantai terbuka (y>=355) sampai sudah sejajar di bawah bukaan pintu (|dx|<=110px)
+                    # sehingga fase masuk pintu lurus vertikal ke atas (nol tabrak sudut isSolid x=857 / x=127!)
+                    if abs(door_x - me.x) > 110.0:
                         door_y = max(door_y, 355.0)
                 if door_y < 330.0 and seg_hits_solid(me.cell, me.x, me.y, door_x, door_y):
                     door_y = 360.0
