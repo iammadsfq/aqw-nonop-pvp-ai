@@ -519,10 +519,12 @@ class BludrutTeamEnv:
         if max_match_time == DEFAULT_MAX_MATCH_TIME:
             if target_kills == 1:
                 self.max_match_time = 90.0 if arena_colosseum else 120.0
+            elif target_kills == 2:
+                self.max_match_time = 180.0 if arena_colosseum else 240.0
             elif arena_colosseum:
                 self.max_match_time = 240.0
             else:
-                self.max_match_time = max_match_time
+                self.max_match_time = 360.0
         else:
             self.max_match_time = max_match_time
 
