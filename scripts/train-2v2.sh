@@ -39,6 +39,7 @@ SEED=42
 OUTPUT_NAME="mappo_v4_stage1"
 WARMSTART_FILE=""
 RESET_DOOR_WEIGHTS=0
+SOFTEN_MOVE_HEADS="1.0"
 ENABLE_GPU="true"
 RUN_LOCAL=0
 PUSH_ONLY=0
@@ -66,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --out-name) OUTPUT_NAME="$2"; shift 2 ;;
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
     --reset-door-weights) RESET_DOOR_WEIGHTS=1; shift 1 ;;
+    --soften-move-heads) SOFTEN_MOVE_HEADS="$2"; shift 2 ;;
     --cpu-kaggle) ENABLE_GPU="false"; shift 1 ;;
     --local) RUN_LOCAL=1; shift 1 ;;
     --push-only) PUSH_ONLY=1; shift 1 ;;
@@ -123,6 +125,7 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --eval-eps "$EVAL_EPS" \
     --seed "$SEED" \
     --warmstart "$WARMSTART_FILE" \
+    --soften-move-heads "$SOFTEN_MOVE_HEADS" \
     --out-dir "$OUTPUT_DIR" \
     --export-ts "$OUTPUT_DIR/weights_2v2.ts"
   cp -f "$OUTPUT_DIR/weights_2v2.ts" src/ai/weights_2v2.ts
@@ -157,7 +160,7 @@ EOF
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
   "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
-  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" << 'PYEOF'
+  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" "$SOFTEN_MOVE_HEADS" << 'PYEOF'
 import base64
 import io
 import pathlib
@@ -168,7 +171,7 @@ import torch
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
     lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
-    embed_dim, hidden_dim, prob_1v1, weapon_rng
+    embed_dim, hidden_dim, prob_1v1, weapon_rng, soften_move_heads
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -294,6 +297,7 @@ if __name__ == "__main__":
         "--eval-interval", "{eval_int}",
         "--eval-eps", "{eval_eps}",
         "--seed", "{seed}",
+        "--soften-move-heads", "{soften_move_heads}",
         "--out-dir", ".",
         "--export-ts", "weights_2v2.ts",
     ]

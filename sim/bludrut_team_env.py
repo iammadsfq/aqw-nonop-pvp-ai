@@ -759,9 +759,9 @@ class BludrutTeamEnv:
         else:
             # Aim at the solid-safe interior of left/right top doors (away from x=857.1 / x=127.3 isSolid corners)
             if door.x_max >= 860.0 and door.y_max <= 310.0:
-                door_x = 805.0
+                door_x = 795.0
             elif door.x_min <= 120.0 and door.y_max <= 310.0:
-                door_x = 175.0
+                door_x = 185.0
             else:
                 door_x = 0.5 * (door.x_min + door.x_max)
             door_y = 0.5 * (door.y_min + door.y_max)
@@ -780,9 +780,9 @@ class BludrutTeamEnv:
                             door_y = 395.0
                         elif (me.x > ox_min and door_x < ox_min) or (me.x < ox_max and door_x > ox_max):
                             door_y = 390.0
-                    # Tetap di lantai terbuka (y>=355) sampai sudah sejajar di bawah bukaan pintu (|dx|<=110px)
-                    # sehingga fase masuk pintu lurus vertikal ke atas (nol tabrak sudut isSolid x=857 / x=127!)
-                    if abs(door_x - me.x) > 110.0:
+                    # Smooth interior-diagonal approach: only hold y>=355 when overshot past outer wall corner
+                    # (eliminates the brittle |dx|<=110 horizontal ping-pong cliff; seg_hits_solid guards isSolid!)
+                    if (door_x >= 750.0 and me.x > 835.0) or (door_x <= 220.0 and me.x < 145.0):
                         door_y = max(door_y, 355.0)
                 if door_y < 330.0 and seg_hits_solid(me.cell, me.x, me.y, door_x, door_y):
                     door_y = 360.0
@@ -1979,7 +1979,7 @@ class BludrutTeamEnv:
             me.illegal_sz_entered = False
         if me.entered_deadend_cell:
             if not any(e.is_active_in_match and e.is_alive and e.cell == me.entered_deadend_cell for e in self.players if e.team != me.team):
-                r_reg -= 0.8
+                r_reg -= 1.8
             me.entered_deadend_cell = ""
         if me.cell in ("Enter0", "Enter1") and prev_cell not in ("Enter0", "Enter1") and me.hp > 0.75 * me.max_hp:
             r_reg -= 0.8

@@ -125,9 +125,9 @@ function doorRelVec(
     doorY = 485.0;
   } else {
     if (door.xMax >= 860.0 && door.yMax <= 310.0) {
-      doorX = 805.0;
+      doorX = 795.0;
     } else if (door.xMin <= 120.0 && door.yMax <= 310.0) {
-      doorX = 175.0;
+      doorX = 185.0;
     } else {
       doorX = 0.5 * (door.xMin + door.xMax);
     }
@@ -151,7 +151,7 @@ function doorRelVec(
             doorY = 390.0;
           }
         }
-        if (Math.abs(doorX - myX) > 110.0) {
+        if ((doorX >= 750.0 && myX > 835.0) || (doorX <= 220.0 && myX < 145.0)) {
           doorY = Math.max(doorY, 355.0);
         }
       }

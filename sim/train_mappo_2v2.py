@@ -467,8 +467,8 @@ class TeamEntityPointerActorCritic(nn.Module):
             (c_dist.entropy() / math.log(5.0)) * c_active
             + 0.50 * (t_dist.entropy() / math.log(float(t_logits.shape[-1]))) * t_active
             + (m_dist.entropy() / math.log(3.0))
-            + 0.35 * (dx_dist.entropy() / math.log(float(NUM_DX_BINS))) * is_moving
-            + 0.35 * (dy_dist.entropy() / math.log(float(NUM_DY_BINS))) * is_moving
+            + 0.60 * (dx_dist.entropy() / math.log(float(NUM_DX_BINS))) * is_moving
+            + 0.60 * (dy_dist.entropy() / math.log(float(NUM_DY_BINS))) * is_moving
         )
         value = self.critic(critic_obs).squeeze(-1)
         return c_act, t_act, m_act, dx_act, dy_act, log_prob, entropy, value, h_out
@@ -991,6 +991,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             nn.init.normal_(policy.self_encoder[0].weight[:, 34:37], mean=0.0, std=0.15)
         print("[✓] Re-initialized self_encoder door columns [17:25, 34:37] (std=0.15)")
 
+    if 0.0 < args.soften_move_heads < 1.0:
+        with torch.no_grad():
+            sc = float(args.soften_move_heads)
+            policy.dx_head.weight.mul_(sc)
+            policy.dx_head.bias.mul_(sc)
+            policy.dy_head.weight.mul_(sc)
+            policy.dy_head.bias.mul_(sc)
+        print(f"[✓] Softened dx_head & dy_head logits by {args.soften_move_heads:.2f}x to revive dx=0 / ±45 bins")
+
     # 3x LR for sparse per-class combat_head
     combat_params = list(policy.combat_head.parameters())
     combat_ids = {id(p) for p in combat_params}
@@ -1116,7 +1125,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         cur_lr = args.lr * (1.0 - 0.65 * frac)
         for pg in optimizer.param_groups:
             pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
-        cur_ent_coef = args.ent_coef * (1.0 - 0.85 * frac)
+        cur_ent_coef = args.ent_coef * (1.0 - 0.55 * frac)
         cur_sp_prob = args.selfplay_prob if upd >= args.selfplay_warmup else 0.0
 
         # Refresh PFSP self-play league pool (snapshot every 15 updates, rotate opp every 5 updates!)
@@ -1444,7 +1453,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
-            door_ok = (not doors_active) or (ev["door_align"] >= 0.40) or (best_score < 0.0)
+            door_ok = (not doors_active) or (ev["door_align"] >= 0.22) or (best_score < 0.0)
             if door_ok and score >= best_score:
                 best_score = score
                 torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, best_ckpt_path)
@@ -1481,6 +1490,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--red-comp", type=str, default="")
     p.add_argument("--warmstart", type=str, default="")
     p.add_argument("--reset-door-weights", action="store_true")
+    p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--out-dir", type=str, default="sim/weights/mappo_v4_stage1")
     p.add_argument("--export-ts", type=str, default="src/ai/weights_2v2.ts")
     p.add_argument("--eval-interval", type=int, default=40)
