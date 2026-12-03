@@ -274,10 +274,8 @@ function triggerMovement(
       const flashSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP") ?? safeSp;
       bot.flash.set("world.myAvatar.dataLeaf.intSP", Math.max(0, flashSp - AQW_SPRINT_STAMINA_COST));
     } catch (_) {}
-    bot.flash.set("world.justRan", true);
     bot.flash.set("world.rootClass.pDash", false);
   } else {
-    bot.flash.set("world.justRan", false);
     bot.flash.set("world.rootClass.pDash", false);
   }
 

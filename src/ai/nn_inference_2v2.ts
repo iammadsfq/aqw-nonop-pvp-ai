@@ -613,14 +613,24 @@ export function inferTeam2v2Decision(
   const targetIdx = argmaxOrSample(tLogits, temperature);
   const rawChosenTarget = targets[targetIdx] ?? null;
 
-  // Pertahankan target hostile terakhir di ruangan yang sama agar AA tidak pernah terputus saat NONE / self-buff!
+  // 1:1 dengan sim/bludrut_team_env.py _resolve_auto_target():
+  // Hanya pertahankan target hostile lama jika MASIH dalam range Auto Attack;
+  // jika musuh lama keluar range sementara musuh lain sudah masuk range (atau lebih dekat), segera alihkan target!
   const myCellLower = (self.cell || "").toLowerCase();
+  const aaRange = roleId === 1 ? 808 : 301;
   const sameCellEnemies = slots.filter(
     (e): e is TrackedEntity => Boolean(e && !e.isAlly && e.alive && (e.cell || "").toLowerCase() === myCellLower)
   );
+  const inAaEnemies = sameCellEnemies.filter((e) => skillInRange(self, e, aaRange));
   let stickyHostile: TrackedEntity | null = null;
   if (lastHostileTargetName) {
-    stickyHostile = sameCellEnemies.find((e) => e.username.toLowerCase() === lastHostileTargetName) ?? null;
+    stickyHostile = inAaEnemies.find((e) => e.username.toLowerCase() === lastHostileTargetName) ?? null;
+  }
+  if (!stickyHostile && inAaEnemies.length > 0) {
+    stickyHostile = inAaEnemies.reduce((best, cur) =>
+      Math.hypot(cur.x - self.x, cur.y - self.y) < Math.hypot(best.x - self.x, best.y - self.y) ? cur : best
+    );
+    lastHostileTargetName = stickyHostile.username.toLowerCase();
   }
   if (!stickyHostile && sameCellEnemies.length > 0) {
     stickyHostile = sameCellEnemies.reduce((best, cur) =>

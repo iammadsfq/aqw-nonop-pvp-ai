@@ -254,10 +254,8 @@ function triggerMovement(
       const flashSp = bot.flash.get<number>("world.myAvatar.dataLeaf.intSP") ?? safeSp;
       bot.flash.set("world.myAvatar.dataLeaf.intSP", Math.max(0, flashSp - AQW_SPRINT_STAMINA_COST));
     } catch (_) {}
-    bot.flash.set("world.justRan", true);
     bot.flash.set("world.rootClass.pDash", false);
   } else {
-    bot.flash.set("world.justRan", false);
     bot.flash.set("world.rootClass.pDash", false);
   }
 
@@ -339,7 +337,13 @@ function selectTargetInClient(
 
   const curTarget = getCurrentTargetPlayerName();
   if (!bot.player.hasTarget || curTarget !== lower) {
-    if (lower !== lastAttackTarget || now - lastAttackCallTs >= 600) {
+    // Sinkronkan target Flash seketika sebelum useSkill() agar skill tidak pernah nyangkut di musuh sebelumnya
+    if (enemyEnt.entId > 0) {
+      try {
+        bot.flash.callGameFunction("world.setTarget", `world.avatars.${enemyEnt.entId}`);
+      } catch (_) {}
+    }
+    if (combatAction !== "NONE" || lower !== lastAttackTarget || now - lastAttackCallTs >= 400) {
       lastAttackTarget = lower;
       lastAttackCallTs = now;
       bot.combat.attackPlayer(targetName);
