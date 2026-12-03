@@ -23,6 +23,7 @@ src/ai/policy_weights.json
 *.env
 .env.*
 !.env.example
+!.env.2v2.example
 
 # Turu / Ruffle runtime data & logs
 /data/

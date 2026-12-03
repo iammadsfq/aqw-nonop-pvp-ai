@@ -493,10 +493,96 @@ function executeDecision2v2(
   }
 }
 
+interface Shared2v2Config {
+  runId: string;
+  room: string;
+  team?: "blue" | "red";
+  joinOrder: number;
+  desiredClass?: string;
+  waitPlayers: number;
+  telemetry: boolean;
+}
+
+function readShared2v2Config(usernameLower: string): Shared2v2Config {
+  const cfg: Shared2v2Config = {
+    runId: "",
+    room: "bludrutbrawl-99999",
+    joinOrder: 0,
+    waitPlayers: 0,
+    telemetry: false,
+  };
+  try {
+    const lines = bot.army.readLog("pvp_2v2_config");
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim().toLowerCase();
+      const val = line.slice(eq + 1).trim();
+      if (!val) continue;
+      if (key === "run_id") cfg.runId = val;
+      else if (key === "room") {
+        cfg.room = val.toLowerCase().startsWith("bludrutbrawl") ? val : `bludrutbrawl-${val}`;
+      } else if (key === "wait_players") {
+        const n = parseInt(val, 10);
+        if (!Number.isNaN(n) && n >= 0) cfg.waitPlayers = n;
+      } else if (key === "telemetry") {
+        cfg.telemetry = val === "1" || val.toLowerCase() === "true";
+      } else if (usernameLower && key === `team.${usernameLower}`) {
+        const t = val.toLowerCase();
+        if (t === "blue" || t === "red") cfg.team = t;
+      } else if (usernameLower && key === `order.${usernameLower}`) {
+        const o = parseInt(val, 10);
+        if (!Number.isNaN(o) && o > 0) cfg.joinOrder = o;
+      } else if (usernameLower && key === `class.${usernameLower}`) {
+        cfg.desiredClass = val;
+      }
+    }
+  } catch (_) {}
+  return cfg;
+}
+
+function waitForJoinTurn(runId: string, myOrder: number): void {
+  if (!runId || myOrder <= 1) return;
+  const needed = myOrder - 1;
+  const deadline = Date.now() + needed * 25_000;
+  let lastLog = 0;
+  while (!bot.shouldExit && Date.now() < deadline) {
+    let joinedBeforeMe = 0;
+    try {
+      const lines = bot.army.readLog("pvp_2v2_sync");
+      const seen = new Set<number>();
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line.startsWith(`joined:${runId}:`)) continue;
+        const slot = parseInt(line.split(":")[2] ?? "", 10);
+        if (!Number.isNaN(slot) && slot >= 1 && slot < myOrder) seen.add(slot);
+      }
+      joinedBeforeMe = seen.size;
+    } catch (_) {}
+    if (joinedBeforeMe >= needed) return;
+    const now = Date.now();
+    if (now - lastLog >= 2500) {
+      lastLog = now;
+      bot.log(`[2v2 Sync] Menunggu giliran join room (slot ${myOrder}, sudah masuk: ${joinedBeforeMe}/${needed})...`);
+    }
+    bot.sleep(300);
+  }
+  bot.log(`[2v2 Sync] Timeout tunggu giliran slot ${myOrder}, lanjut join room.`);
+}
+
 export default async function main(): Promise<void> {
   try {
+    bot.log(`[MAPPO 2v2] Menunggu login & karakter selesai dimuat...`);
+    while (!bot.player.loggedIn || !bot.player.loaded) bot.sleep(500);
+
+    const myUserLower = (bot.player.username || "").trim().toLowerCase();
+    const sharedCfg = readShared2v2Config(myUserLower);
+
     const rawArgs = typeof process !== "undefined" && process.argv ? process.argv : [];
     const teamArg =
+      sharedCfg.team ??
       rawArgs.find((a) => a.startsWith("--team="))?.split("=")[1]?.toLowerCase() ??
       (rawArgs.includes("--red") || rawArgs.includes("red") ? "red" : undefined) ??
       (rawArgs.includes("--blue") || rawArgs.includes("blue") ? "blue" : undefined) ??
@@ -512,26 +598,73 @@ export default async function main(): Promise<void> {
       safezoneCell,
     });
 
-    bot.log(`[MAPPO 2v2] Menginisialisasi match 2v2 Bludrut Brawl untuk Tim ${isRedTeam ? "RED" : "BLUE"}...`);
-    while (!bot.player.loggedIn || !bot.player.loaded) bot.sleep(500);
+    bot.log(
+      `[MAPPO 2v2] Init akun=${bot.player.username} | TargetTim=${isRedTeam ? "RED" : "BLUE"} | Room=${sharedCfg.room}` +
+        (sharedCfg.joinOrder > 0 ? ` | JoinOrder=#${sharedCfg.joinOrder}` : "")
+    );
 
     bot.options.infiniteRange = false;
     bot.options.aggroMonsters = false;
     bot.options.aggroAllMonsters = false;
     bot.options.attackWithoutTarget = false;
 
-    loadTeamWeights();
-    const tracker = new EntityTracker();
-
-    if (bot.map.name.toLowerCase() !== "bludrutbrawl") {
-      const joinCell = isRedTeam ? "Enter1" : "Enter0";
-      bot.map.join("bludrutbrawl-99999", joinCell, "Spawn");
-      bot.wait.forMapLoad("bludrutbrawl", 30);
-      bot.sleep(1000);
+    // Auto-equip class yang diminta (hanya jika belum terpasang & belum di arena combat)
+    if (sharedCfg.desiredClass && bot.map.name.toLowerCase() !== "bludrutbrawl") {
+      const curCls = (bot.player.currentClass ?? "").trim();
+      if (curCls.toLowerCase() !== sharedCfg.desiredClass.toLowerCase()) {
+        bot.log(`[2v2 Setup] Equip class "${sharedCfg.desiredClass}" (saat ini: "${curCls || "unknown"}")...`);
+        try {
+          bot.inventory.equipItem(sharedCfg.desiredClass);
+          bot.sleep(1000);
+        } catch (e) {
+          bot.log(`[2v2 Setup] Gagal auto-equip "${sharedCfg.desiredClass}": ${String(e)}`);
+        }
+      }
     }
 
-    // Telemetry recorder opt-in (set AQW_TELEMETRY=1 untuk merekam log; default OFF agar 4 bot nol overhead disk I/O)
-    const enableTelemetry = typeof process !== "undefined" && process.env?.AQW_TELEMETRY === "1";
+    loadTeamWeights();
+
+    if (bot.map.name.toLowerCase() !== "bludrutbrawl") {
+      // Join bergiliran (1=Blue1, 2=Red1, 3=Blue2, 4=Red2) agar pembagian tim server AQW 100% sesuai
+      waitForJoinTurn(sharedCfg.runId, sharedCfg.joinOrder);
+      const joinCell = isRedTeam ? "Enter1" : "Enter0";
+      bot.log(`[2v2 Setup] Joining ${sharedCfg.room} (${joinCell})...`);
+      bot.map.join(sharedCfg.room, joinCell, "Spawn");
+      bot.wait.forMapLoad("bludrutbrawl", 30);
+      bot.sleep(900);
+    }
+
+    if (sharedCfg.runId && sharedCfg.joinOrder > 0) {
+      try {
+        bot.army.appendLog("pvp_2v2_sync", `joined:${sharedCfg.runId}:${sharedCfg.joinOrder}:${myUserLower}`);
+      } catch (_) {}
+    }
+
+    // Sinkronisasi start: tunggu semua 4 pemain masuk room di safezone sebelum serentak maju
+    if (sharedCfg.waitPlayers > 1) {
+      const waitDeadline = Date.now() + 60_000;
+      let lastWaitLog = 0;
+      while (!bot.shouldExit && Date.now() < waitDeadline) {
+        const count = bot.map.playerNames.length;
+        if (count >= sharedCfg.waitPlayers) {
+          bot.log(`[2v2 Sync] Semua ${count}/${sharedCfg.waitPlayers} pemain sudah di room! Memulai match dalam 1.5s...`);
+          bot.sleep(1500);
+          break;
+        }
+        const now = Date.now();
+        if (now - lastWaitLog >= 3000) {
+          lastWaitLog = now;
+          bot.log(`[2v2 Sync] Menunggu semua pemain masuk room (${count}/${sharedCfg.waitPlayers})...`);
+        }
+        bot.sleep(300);
+      }
+    }
+
+    const tracker = new EntityTracker();
+
+    // Telemetry recorder opt-in (via pvp_2v2_config telemetry=1 atau AQW_TELEMETRY=1; default OFF)
+    const enableTelemetry =
+      sharedCfg.telemetry || (typeof process !== "undefined" && process.env?.AQW_TELEMETRY === "1");
     if (enableTelemetry) {
       attachCombatTelemetryListeners({
         onlySelf: true,

@@ -7,7 +7,8 @@
   "scripts": {
     "typecheck": "npx -y -p typescript@5.9.3 tsc --noEmit -p .",
     "turu:gui": "./scripts/run-turu.sh",
-    "turu:headless": "./scripts/run-turu-headless.sh"
+    "turu:headless": "./scripts/run-turu-headless.sh",
+    "test:2v2": "./scripts/test-2v2.sh"
   },
   "devDependencies": {
     "@types/node": "^26.6.6"
