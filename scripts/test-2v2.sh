@@ -266,9 +266,8 @@ for idx in 0 2 1 3; do
     cmd+=("--headless")
   fi
   cmd+=(
-    "--exit-with-parent"
-    "--monitor" "127.0.0.1:${mon_port}"
-    "--api" "127.0.0.1:${api_port}"
+    "--monitor=127.0.0.1:${mon_port}"
+    "--api=127.0.0.1:${api_port}"
     "--user" "$user"
     "--server" "$SERVER"
     "--run-script" "$SCRIPT_PATH"
@@ -308,7 +307,7 @@ if [[ "$NO_TAIL" -eq 0 ]]; then
     color="${COLORS[$i]}"
     log_file="$LOG_DIR/${slot_low}_${user}.log"
     tail -n +1 -F "$log_file" 2>/dev/null | awk -v pfx="${color}[${slot}:${user}]${C_RST}" '
-      /\[MAPPO|\[2v2|\[TeamSync|\[ScreenTransition|\[FATAL|\[Telemetry|Logged in|Connected|Joined|error|ERROR|panic/ {
+      /\[MAPPO|\[2v2|\[TeamSync|\[ScreenTransition|\[FATAL|\[Telemetry|Web monitor|Control API|Logged in|Connected|Joined|Script|error|ERROR|panic/ {
         print pfx " " $0; fflush();
       }
     ' &

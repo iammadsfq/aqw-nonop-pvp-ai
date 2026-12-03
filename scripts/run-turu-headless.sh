@@ -9,6 +9,6 @@ export TURU_API_TOKEN="${TURU_API_TOKEN:-aqw_pvp_secret_token_12345}"
 cd "/home/saf/saf/projects/AQW/turu"
 exec ./turu \
   --headless \
-  --monitor 127.0.0.1:8790 \
-  --api 127.0.0.1:8791 \
+  --monitor=127.0.0.1:8790 \
+  --api=127.0.0.1:8791 \
   "$@"
