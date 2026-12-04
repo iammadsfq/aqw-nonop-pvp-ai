@@ -373,19 +373,22 @@ export function inferTeam2v2Decision(
 
   const wSelfIn = get("self_encoder.0.weight").shape[1]!;
   const wEntIn = get("entity_encoder.0.weight").shape[1]!;
-  const isV3OrV4Obs = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
+  const isV5Obs = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
+  const isV3OrV4Obs = wSelfIn === 43 && wEntIn === 32;
 
-  const selfObsSlice = isV3OrV4Obs
+  const selfObsSlice = isV5Obs
     ? obs.subarray(0, TEAM_SELF_OBS_DIM)
-    : (() => {
-        const legacy = new Float32Array(33);
-        for (let i = 0; i < 26; i++) legacy[i] = obs[i]!;
-        legacy[26] = 0.0;
-        for (let c = 0; c < 6; c++) legacy[27 + c] = obs[37 + c]!;
-        return legacy;
-      })();
+    : isV3OrV4Obs
+      ? obs.subarray(0, 43)
+      : (() => {
+          const legacy = new Float32Array(33);
+          for (let i = 0; i < 26; i++) legacy[i] = obs[i]!;
+          legacy[26] = 0.0;
+          for (let c = 0; c < 6; c++) legacy[27 + c] = obs[37 + c]!;
+          return legacy;
+        })();
 
-  // 1. Self & Entity Encoders (v4 uses SiLU; v3 uses Tanh)
+  // 1. Self & Entity Encoders (v4/v5 use SiLU; v3 uses Tanh)
   let selfFeat = linearFlat(selfObsSlice, get("self_encoder.0.weight").data, get("self_encoder.0.weight").shape, get("self_encoder.0.bias").data);
   selfFeat = layerNormFlat(selfFeat, get("self_encoder.1.weight").data, get("self_encoder.1.bias").data);
   selfFeat = isV4 ? siluVec(selfFeat) : tanhVec(selfFeat);
@@ -401,15 +404,17 @@ export function inferTeam2v2Decision(
     const isAlly = Math.min(1.0, Math.max(0.0, obs[off + 2]!));
     entValidArr.push(isValid);
     entAllyArr.push(isAlly);
-    const entSlice = isV3OrV4Obs
+    const entSlice = isV5Obs
       ? obs.subarray(off, off + TEAM_ENT_OBS_DIM)
-      : (() => {
-          const legacy = new Float32Array(22);
-          for (let i = 0; i < 20; i++) legacy[i] = obs[off + i]!;
-          legacy[20] = 0.0;
-          legacy[21] = obs[off + 20]!;
-          return legacy;
-        })();
+      : isV3OrV4Obs
+        ? obs.subarray(off, off + 32)
+        : (() => {
+            const legacy = new Float32Array(22);
+            for (let i = 0; i < 20; i++) legacy[i] = obs[off + i]!;
+            legacy[20] = 0.0;
+            legacy[21] = obs[off + 20]!;
+            return legacy;
+          })();
     let emb = linearFlat(entSlice, get("entity_encoder.0.weight").data, get("entity_encoder.0.weight").shape, get("entity_encoder.0.bias").data);
     emb = layerNormFlat(emb, get("entity_encoder.1.weight").data, get("entity_encoder.1.bias").data);
     emb = isV4 ? siluVec(emb) : tanhVec(emb);
@@ -559,7 +564,20 @@ export function inferTeam2v2Decision(
     for (let k = 0; k < 5; k++) cLogits[k] = rawCLogits[k]!;
   }
   const tMasks: boolean[][] = Array.from({ length: 5 }, () => new Array(targets.length).fill(false));
-  tMasks[0]![0] = true;
+  // v5: unmask tMasks[0] (NONE / Auto-Attack ticks) for all alive enemies in AA range (301px) 1:1 with compute_masks()!
+  if (isV5Obs && self.alive && !self.isStunned) {
+    let anyAaValid = false;
+    for (let ti = 0; ti < targets.length; ti++) {
+      const ent = targets[ti];
+      if (ent && !ent.isAlly && ent.alive && skillInRange(self, ent, 301)) {
+        tMasks[0]![ti] = true;
+        anyAaValid = true;
+      }
+    }
+    if (!anyAaValid) tMasks[0]![0] = true;
+  } else {
+    tMasks[0]![0] = true;
+  }
 
   for (let actI = 1; actI <= 4; actI++) {
     const rule = rules[actI - 1]!;
@@ -647,6 +665,10 @@ export function inferTeam2v2Decision(
     } else if (chosenRule.tgt === "f" && rawChosenTarget && rawChosenTarget.isAlly && rawChosenTarget.username !== self.username) {
       effectiveTargetName = rawChosenTarget.username;
     }
+  } else if (isV5Obs && rawChosenTarget && !rawChosenTarget.isAlly && rawChosenTarget.alive && skillInRange(self, rawChosenTarget, 301)) {
+    // v5 Pure RL AA targeting: NN target_head directly picks which enemy in AA range to focus on NONE ticks!
+    lastHostileTargetName = rawChosenTarget.username.toLowerCase();
+    effectiveTargetName = rawChosenTarget.username;
   }
 
   // 6. Movement Heads (v4: Role-Split Autoregressive Discrete Cartesian | v3: Polar)
@@ -732,6 +754,6 @@ export function inferTeam2v2Decision(
     combatAction: chosenCombat,
     movement: { type: chosenMove, targetX, targetY, targetCell, targetPad },
     targetName: effectiveTargetName,
-    reason: `[MAPPO v4] ${chosenCombat}${effectiveTargetName ? `->${effectiveTargetName}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
+    reason: `[MAPPO ${isV5Obs ? "v5" : "v4"}] ${chosenCombat}${effectiveTargetName ? `->${effectiveTargetName}` : ""} | ${chosenMove} (${targetX},${targetY})${targetCell ? ` [Door:${targetCell}]` : ""}`,
   };
 }

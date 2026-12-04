@@ -29,7 +29,8 @@ PROB_1V1="0.30"
 WEAPON_RNG="stable"
 KILLS=1
 LR="3e-4"
-GAMMA="0.995"
+GAMMA="0.998"
+GAE_LAMBDA="0.975"
 ENT_COEF="0.010"
 SELFPLAY_PROB="0.50"
 SELFPLAY_WARMUP=100
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --kills) KILLS="$2"; shift 2 ;;
     --lr) LR="$2"; shift 2 ;;
     --gamma) GAMMA="$2"; shift 2 ;;
+    --gae-lambda) GAE_LAMBDA="$2"; shift 2 ;;
     --ent-coef) ENT_COEF="$2"; shift 2 ;;
     --selfplay-prob) SELFPLAY_PROB="$2"; shift 2 ;;
     --selfplay-warmup) SELFPLAY_WARMUP="$2"; shift 2 ;;
@@ -118,6 +120,7 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --target-kills "$KILLS" \
     --lr "$LR" \
     --gamma "$GAMMA" \
+    --gae-lambda "$GAE_LAMBDA" \
     --ent-coef "$ENT_COEF" \
     --selfplay-prob "$SELFPLAY_PROB" \
     --selfplay-warmup "$SELFPLAY_WARMUP" \
@@ -158,7 +161,7 @@ EOF
 "$PYTHON_BIN" - \
   "$STAGE_DIR/train_mappo_2v2_bundle.py" \
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
-  "$LR" "$GAMMA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
+  "$LR" "$GAMMA" "$GAE_LAMBDA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
   "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" "$SOFTEN_MOVE_HEADS" << 'PYEOF'
 import base64
@@ -170,7 +173,7 @@ import torch
 
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
-    lr, gamma, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
+    lr, gamma, gae_lambda, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
     embed_dim, hidden_dim, prob_1v1, weapon_rng, soften_move_heads
 ) = sys.argv[1:]
 
@@ -196,26 +199,34 @@ trn_src = trn_src.split('if __name__ == "__main__":')[0]
 
 ws_b64 = ""
 if ws_path and pathlib.Path(ws_path).is_file():
-    ckpt = torch.load(ws_path, map_location="cpu")
+    ckpt = torch.load(ws_path, map_location="cpu", weights_only=False)
     sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-    sd_compact = {}
-    for k, v in sd.items():
-        if torch.is_floating_point(v) and v.ndim >= 2:
-            # Per-row symmetric int8 quantization (~50% smaller than fp16, <0.001 max error, fits Kaggle 1MB limit!)
-            vf = v.float()
-            max_abs = vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-            scale = max_abs / 127.0
-            q = torch.round(vf / scale).clamp(-127, 127).to(torch.int8)
-            sd_compact[k] = {"_q8": True, "w": q, "s": scale.half()}
-        elif torch.is_floating_point(v):
-            sd_compact[k] = v.half()
-        else:
-            sd_compact[k] = v
-    buf = io.BytesIO()
-    torch.save({"model": sd_compact}, buf)
-    comp = zlib.compress(buf.getvalue(), 9)
-    ws_b64 = base64.b64encode(comp).decode("ascii")
-    print(f"[✓] Embedded per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+    def _pack_sd(skip_critic: bool) -> str:
+        sd_compact = {}
+        for k, v in sd.items():
+            if k.startswith("critic."):
+                continue  # legacy v4 flat MLP critic never loaded into v5 recurrent critic
+            if skip_critic and k.startswith("critic_"):
+                continue
+            if torch.is_floating_point(v) and v.ndim >= 2:
+                vf = v.float()
+                max_abs = vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+                scale = max_abs / 127.0
+                q = torch.round(vf / scale).clamp(-127, 127).to(torch.int8)
+                sd_compact[k] = {"_q8": True, "w": q, "s": scale.half()}
+            elif torch.is_floating_point(v):
+                sd_compact[k] = v.half()
+            else:
+                sd_compact[k] = v
+        buf = io.BytesIO()
+        torch.save({"model": sd_compact}, buf)
+        return base64.b64encode(zlib.compress(buf.getvalue(), 9)).decode("ascii")
+    ws_b64 = _pack_sd(skip_critic=False)
+    if len(ws_b64) > 780_000:
+        ws_b64 = _pack_sd(skip_critic=True)
+        print(f"[✓] Embedded actor-only per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+    else:
+        print(f"[✓] Embedded per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
 
 stage_int = int(stage)
 arena_col = "True" if stage_int in (1, 2) else "False"
@@ -291,6 +302,7 @@ if __name__ == "__main__":
         "--target-kills", "{kills}",
         "--lr", "{lr}",
         "--gamma", "{gamma}",
+        "--gae-lambda", "{gae_lambda}",
         "--ent-coef", "{ent_coef}",
         "--selfplay-prob", "{sp_prob}",
         "--selfplay-warmup", "{sp_warmup}",

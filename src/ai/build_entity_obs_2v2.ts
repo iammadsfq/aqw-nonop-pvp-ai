@@ -1,5 +1,5 @@
 // src/ai/build_entity_obs_2v2.ts
-// 1:1 parity with sim/bludrut_team_env.py v3 (SELF_OBS_DIM=43, ENT_OBS_DIM=32, 3 slots = 139 dims for Unified 1v1+2v2).
+// 1:1 parity with sim/bludrut_team_env.py v5 (SELF_OBS_DIM=50, ENT_OBS_DIM=36, 3 slots = 158 dims for Unified 1v1+2v2).
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
 import {
   SCREEN_INDICES,
@@ -12,10 +12,10 @@ import {
   type DoorTriggerArea,
 } from "../config/constants";
 
-export const TEAM_SELF_OBS_DIM = 43;
-export const TEAM_ENT_OBS_DIM = 32;
+export const TEAM_SELF_OBS_DIM = 50;
+export const TEAM_ENT_OBS_DIM = 36;
 export const TEAM_NUM_SLOTS_2V2 = 3; // [Ally0, Enemy0, Enemy1]
-export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 139
+export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 158
 
 const FLOOR_WIDTH = 895.0;
 const FLOOR_HEIGHT = 245.0;
@@ -137,11 +137,11 @@ function doorRelVec(
         let obsXMin = -1;
         let obsXMax = -1;
         if (cell === "Morale0C" || cell === "Morale1C") {
-          obsXMin = 350.0;
-          obsXMax = 625.0;
+          obsXMin = 325.0;
+          obsXMax = 650.0;
         } else if (cell === "Crosslower") {
-          obsXMin = 380.0;
-          obsXMax = 595.0;
+          obsXMin = 355.0;
+          obsXMax = 620.0;
         }
         if (obsXMin >= 0) {
           if (myX >= obsXMin && myX <= obsXMax && myY < 335.0) {
@@ -330,7 +330,41 @@ export function buildTeamEntityObservation2v2(
     obs[37 + c] = c === selfCid ? 1.0 : 0.0;
   }
 
-  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (32 dims each)
+  // v5 Higher-Order Strategic Self Sensors [43..49] (1:1 with sim/bludrut_team_env.py)
+  const mySz = self.pvpTeam === 1 ? "Enter1" : "Enter0";
+  let szDx = 0.0;
+  let szDy = 0.0;
+  let szHops = 0.0;
+  if (myCell.toLowerCase() !== mySz.toLowerCase()) {
+    const szDoor = bestDoorToGoal(myCell, self.pvpTeam, mySz);
+    if (szDoor) {
+      [szDx, szDy] = doorRelVec(myCell, myX, myY, szDoor, true);
+    }
+    szHops = Math.min(1.0, getGraphHops(myCell, mySz) / 5.0);
+  }
+  let allyRespawnFrac = 0.0;
+  let enemyRespawnFrac = 0.0;
+  let myAliveCnt = self.alive ? 1 : 0;
+  let oppAliveCnt = 0;
+  for (const a of allies) {
+    if (a.alive) myAliveCnt += 1;
+    else allyRespawnFrac = Math.max(allyRespawnFrac, Math.min(1.0, Math.max(0.0, (a.respawnTimer ?? 0.0) / 10.0)));
+  }
+  for (const e of enemies) {
+    if (e.alive) oppAliveCnt += 1;
+    else enemyRespawnFrac = Math.max(enemyRespawnFrac, Math.min(1.0, Math.max(0.0, (e.respawnTimer ?? 0.0) / 10.0)));
+  }
+  const aliveDiff = Math.min(1.0, Math.max(-1.0, (myAliveCnt - oppAliveCnt) / 2.0));
+
+  obs[43] = tracker.getCanEnterSz() ? 1.0 : 0.0;
+  obs[44] = szDx;
+  obs[45] = szDy;
+  obs[46] = szHops;
+  obs[47] = allyRespawnFrac;
+  obs[48] = enemyRespawnFrac;
+  obs[49] = aliveDiff;
+
+  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (36 dims each)
   for (let si = 0; si < TEAM_NUM_SLOTS_2V2; si++) {
     const off = TEAM_SELF_OBS_DIM + si * TEAM_ENT_OBS_DIM;
     const ent = slots[si];
@@ -351,6 +385,7 @@ export function buildTeamEntityObservation2v2(
     let inRanged = 0.0;
     let entVx = 0.0;
     let entVy = 0.0;
+    let isSprinting = 0.0;
 
     if (sameCell) {
       const dx = ent.x - myX;
@@ -363,6 +398,7 @@ export function buildTeamEntityObservation2v2(
       inRanged = Math.abs(dx) <= 840.0 && Math.abs(dy) <= 180.0 ? 1.0 : 0.0;
       entVx = Math.min(1.0, Math.max(-1.0, (ent.vx ?? 0.0) / VEL_NORM_PX_S));
       entVy = Math.min(1.0, Math.max(-1.0, (ent.vy ?? 0.0) / VEL_NORM_PX_S));
+      isSprinting = Math.hypot(ent.vx ?? 0.0, ent.vy ?? 0.0) > 220.0 ? 1.0 : 0.0;
     }
 
     let hasBuffOrHot = ent.shieldHp > 0;
@@ -372,6 +408,8 @@ export function buildTeamEntityObservation2v2(
       if (a.isDebuff) hasDebuff = true;
     }
     const entCid = resolveClassId(ent.className);
+    const hpNorm = Math.min(1.0, Math.max(0.0, ent.hp_norm));
+    const executeUrgency = ent.alive ? Math.min(1.0, Math.max(0.0, (0.40 - hpNorm) / 0.40)) : 0.0;
 
     obs[off + 0] = 1.0;
     obs[off + 1] = ent.alive ? 1.0 : 0.0;
@@ -381,7 +419,7 @@ export function buildTeamEntityObservation2v2(
     obs[off + 5] = relX;
     obs[off + 6] = relY;
     obs[off + 7] = inMelee;
-    obs[off + 8] = Math.min(1.0, Math.max(0.0, ent.hp_norm));
+    obs[off + 8] = hpNorm;
     obs[off + 9] = Math.min(1.0, Math.max(0.0, ent.mp_norm));
     obs[off + 10] = Math.min(1.0, Math.max(0.0, (ent.stats.inDmgMult ?? 1.0) / 2.0));
     obs[off + 11] = ent.isStunned ? 1.0 : 0.0;
@@ -402,7 +440,15 @@ export function buildTeamEntityObservation2v2(
     obs[off + 29] = ent.activeAuras.has("on guard") ? 1.0 : 0.0;
     obs[off + 30] = ent.activeAuras.has("shadowblade") ? 1.0 : 0.0;
     obs[off + 31] = ent.activeAuras.has("thin air") ? 1.0 : 0.0;
+    obs[off + 32] = Math.min(1.0, Math.max(0.0, ent.stats.dodgeRate ?? 0.2253));
+    obs[off + 33] = Math.min(1.0, Math.max(0.0, ent.sp_norm));
+    obs[off + 34] = isSprinting;
+    obs[off + 35] = executeUrgency;
   }
 
+  for (let i = 0; i < obs.length; i++) {
+    const v = obs[i]!;
+    obs[i] = v > 1.0 ? 1.0 : (v < -1.0 ? -1.0 : v);
+  }
   return { obs, slots };
 }

@@ -57,6 +57,8 @@ class MockTracker {
             tauntSourceName: "",
             className: "Battle Warrior",
             roleCategory: 0,
+            thinAirStacks: 0,
+            respawnTimer: 0.0,
             timeSinceLastAction: 0.0,
             lastSeenTs: Date.now(),
         };
@@ -89,6 +91,8 @@ class MockTracker {
             tauntSourceName: "",
             className: "Battle Warrior",
             roleCategory: 0,
+            thinAirStacks: 0,
+            respawnTimer: 0.0,
             timeSinceLastAction: 0.0,
             lastSeenTs: Date.now(),
         };

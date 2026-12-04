@@ -226,12 +226,32 @@ class TeamEntityPointerActorCritic(nn.Module):
         self.dx_head = _ortho_init(nn.Linear(head_dim + 3, NUM_MOVE_ROLES * NUM_DX_BINS), std=0.01)
         self.dy_head = _ortho_init(nn.Linear(head_dim + 3 + NUM_DX_BINS, NUM_MOVE_ROLES * NUM_DY_BINS), std=0.01)
 
-        # Centralized CTDE Critic with LayerNorm + SiLU
-        self.critic = nn.Sequential(
-            _ortho_init(nn.Linear(self.critic_obs_dim, 256)),
-            nn.LayerNorm(256),
+        # Centralized Recurrent Entity-Attention CTDE Critic (training-only, 0 live TS overhead!)
+        self.priv_dim = self.critic_obs_dim - self.actor_obs_dim
+        self.critic_self_enc = nn.Sequential(
+            _ortho_init(nn.Linear(SELF_OBS_DIM + self.priv_dim, embed_dim)),
+            nn.LayerNorm(embed_dim),
             nn.SiLU(),
-            _ortho_init(nn.Linear(256, hidden_dim)),
+        )
+        self.critic_ent_enc = nn.Sequential(
+            _ortho_init(nn.Linear(ENT_OBS_DIM, embed_dim)),
+            nn.LayerNorm(embed_dim),
+            nn.SiLU(),
+        )
+        self.critic_tf = EntityTransformerBlock(embed_dim=embed_dim, num_heads=TF_NUM_HEADS)
+        self.critic_fusion = nn.Sequential(
+            _ortho_init(nn.Linear(embed_dim * 3, hidden_dim)),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.critic_gru = nn.GRU(hidden_dim, hidden_dim, batch_first=True)
+        for name, param in self.critic_gru.named_parameters():
+            if "weight" in name:
+                nn.init.orthogonal_(param)
+            elif "bias" in name:
+                nn.init.constant_(param, 0.0)
+        self.critic_head = nn.Sequential(
+            _ortho_init(nn.Linear(hidden_dim * 2, hidden_dim)),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             _ortho_init(nn.Linear(hidden_dim, 1), std=1.0),
@@ -329,6 +349,54 @@ class TeamEntityPointerActorCritic(nn.Module):
         head_in = torch.cat([fused, gru_out], dim=-1)  # [B, T, 2H]
         return head_in, tok, h_out
 
+    def encode_critic(
+        self,
+        critic_obs: torch.Tensor,               # [B, T, critic_obs_dim]
+        hc_in: torch.Tensor,                    # [1, B, H]
+        dones: Optional[torch.Tensor] = None,   # [B, T]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, T, _ = critic_obs.shape
+        c_self_in = torch.cat(
+            [critic_obs[:, :, :SELF_OBS_DIM], critic_obs[:, :, self.actor_obs_dim:]], dim=-1
+        )
+        c_self_feat = self.critic_self_enc(c_self_in)
+        n_ent = (self.actor_obs_dim - SELF_OBS_DIM) // ENT_OBS_DIM
+        c_ent_raw = critic_obs[:, :, SELF_OBS_DIM:self.actor_obs_dim].view(B, T, n_ent, ENT_OBS_DIM)
+        ent_valid = c_ent_raw[:, :, :, 0:1].clamp(0.0, 1.0)
+        ent_is_ally = c_ent_raw[:, :, :, 2:3].clamp(0.0, 1.0)
+        c_ent_emb = self.critic_ent_enc(c_ent_raw)
+
+        tok = torch.cat([c_self_feat.unsqueeze(2), c_ent_emb], dim=2)
+        self_valid = torch.ones((B, T, 1), dtype=torch.bool, device=critic_obs.device)
+        tok_mask = torch.cat([self_valid, ent_valid.squeeze(-1) > 0.5], dim=2)
+        tok = self.critic_tf(tok, tok_mask)
+
+        c_self_ctx = tok[:, :, 0]
+        c_ent_ctx = tok[:, :, 1:]
+        ally_w = ent_valid * ent_is_ally
+        enemy_w = ent_valid * (1.0 - ent_is_ally)
+        ally_pool = (c_ent_ctx * ally_w).sum(dim=2) / ally_w.sum(dim=2).clamp(min=1.0)
+        enemy_pool = (c_ent_ctx * enemy_w).sum(dim=2) / enemy_w.sum(dim=2).clamp(min=1.0)
+        c_fused = self.critic_fusion(torch.cat([c_self_ctx, ally_pool, enemy_pool], dim=-1))
+
+        if dones is None:
+            cgru_out, hc_out = self.critic_gru(c_fused, hc_in)
+        elif T == 1 or (dones[:, 1:].sum() == 0):
+            hc0 = hc_in * (1.0 - dones[:, 0]).view(1, -1, 1)
+            cgru_out, hc_out = self.critic_gru(c_fused, hc0)
+        else:
+            outs = []
+            h = hc_in
+            for t in range(T):
+                h = h * (1.0 - dones[:, t]).view(1, -1, 1)
+                o, h = self.critic_gru(c_fused[:, t:t + 1], h)
+                outs.append(o)
+            cgru_out = torch.cat(outs, dim=1)
+            hc_out = h
+
+        val = self.critic_head(torch.cat([c_fused, cgru_out], dim=-1)).squeeze(-1)
+        return val, hc_out
+
     def _compute_target_logits(self, head_in: torch.Tensor, cand_emb: torch.Tensor) -> torch.Tensor:
         q = self.target_query(head_in)                 # [B, T, E]
         k = self.target_key_proj(cand_emb)             # [B, T, 1+N, E]
@@ -414,6 +482,7 @@ class TeamEntityPointerActorCritic(nn.Module):
         t_mask: torch.Tensor,
         m_mask: torch.Tensor,
         critic_obs: torch.Tensor,
+        hc_in: Optional[torch.Tensor] = None,
         c_act: Optional[torch.Tensor] = None,
         t_act: Optional[torch.Tensor] = None,
         m_act: Optional[torch.Tensor] = None,
@@ -451,8 +520,11 @@ class TeamEntityPointerActorCritic(nn.Module):
         if dy_act is None:
             dy_act = dy_dist.sample()
 
-        t_active = ((c_act > 0) & (active_t_mask.sum(dim=-1) > 1)).float()
+        # v5: target_head trains on ALL ticks with >=2 legal targets (both manual skills AND AA NONE ticks!)
+        t_active = (active_t_mask.sum(dim=-1) > 1).float()
         c_active = (c_mask.sum(dim=-1) > 1).float()
+        # Zero empty-room entropy bribe: only apply combat_head entropy when enemy <= 1 hop (B1 pre-buff or same room!)
+        near_enemy_ent = (obs[:, :, 24] <= 0.25).float()
         is_moving = (m_act > 0).float()
 
         log_prob = (
@@ -462,16 +534,18 @@ class TeamEntityPointerActorCritic(nn.Module):
             + dx_dist.log_prob(dx_act) * is_moving
             + dy_dist.log_prob(dy_act) * is_moving
         )
-        # Per-head normalized entropy (balanced across combat, target, move, dx, dy)
+        # Per-head normalized entropy (zero back-room self-buff bribe, strong target & Cartesian coverage)
         entropy = (
-            (c_dist.entropy() / math.log(5.0)) * c_active
-            + 0.50 * (t_dist.entropy() / math.log(float(t_logits.shape[-1]))) * t_active
+            (c_dist.entropy() / math.log(5.0)) * c_active * near_enemy_ent
+            + 0.60 * (t_dist.entropy() / math.log(float(t_logits.shape[-1]))) * t_active
             + (m_dist.entropy() / math.log(3.0))
-            + 0.60 * (dx_dist.entropy() / math.log(float(NUM_DX_BINS))) * is_moving
-            + 0.60 * (dy_dist.entropy() / math.log(float(NUM_DY_BINS))) * is_moving
+            + 0.50 * (dx_dist.entropy() / math.log(float(NUM_DX_BINS))) * is_moving
+            + 0.50 * (dy_dist.entropy() / math.log(float(NUM_DY_BINS))) * is_moving
         )
-        value = self.critic(critic_obs).squeeze(-1)
-        return c_act, t_act, m_act, dx_act, dy_act, log_prob, entropy, value, h_out
+        if hc_in is None:
+            hc_in = torch.zeros_like(h_in)
+        value, hc_out = self.encode_critic(critic_obs, hc_in, dones)
+        return c_act, t_act, m_act, dx_act, dy_act, log_prob, entropy, value, h_out, hc_out
 
 
 # ==============================================================================
@@ -502,11 +576,12 @@ def select_sparring_team_action(
 
     same_room_enemies = [e for e in enemies if e.cell == me.cell]
     if same_room_enemies:
-        if archetype == "ReactiveCounter":
+        if archetype in ("ReactiveCounter", "TacticalMacro"):
             def _rc_key(e: TeamEntity) -> float:
-                pen = 0.45 if ("On Guard" in e.active_auras and e.hp > 0.30 * e.max_hp) else 0.0
+                pen_og = 0.45 if ("On Guard" in e.active_auras and e.hp > 0.30 * e.max_hp) else 0.0
+                pen_dodge = 0.55 * max(0.0, e.dodge_rate - 0.22) if e.hp > 0.25 * e.max_hp else 0.0
                 sup_bonus = -0.15 if e.profile.is_support else 0.0
-                return (e.hp / e.max_hp) + pen + sup_bonus
+                return (e.hp / e.max_hp) + pen_og + pen_dodge + sup_bonus
             focus_enemy = min(same_room_enemies, key=_rc_key)
         elif archetype == "FocusRushers":
             focus_enemy = min(same_room_enemies, key=lambda e: (e.hp / e.max_hp) - (0.15 if e.profile.is_support else 0.0))
@@ -516,6 +591,7 @@ def select_sparring_team_action(
         focus_enemy = min(enemies, key=lambda e: CELL_GRAPH_DIST.get((me.cell, e.cell), 9))
 
     focus_idx = targets.index(focus_enemy)
+    hops_to_focus = CELL_GRAPH_DIST.get((me.cell, focus_enemy.cell), 5)
     wounded_ally = min(
         [a for a in allies if a.cell == me.cell],
         key=lambda a: a.hp / a.max_hp,
@@ -527,7 +603,8 @@ def select_sparring_team_action(
     target_act = focus_idx
     cls = me.role_name
     enemy_has_og = ("On Guard" in focus_enemy.active_auras) and (focus_enemy.hp > 0.30 * focus_enemy.max_hp)
-    hold_nuke = (archetype == "ReactiveCounter") and enemy_has_og
+    hold_nuke = (archetype in ("ReactiveCounter", "TacticalMacro")) and enemy_has_og
+    allow_self_buff = (hops_to_focus <= 1) or (archetype not in ("ReactiveCounter", "TacticalMacro"))
 
     def _try_cast(act_i: int, preferred_ti: int) -> bool:
         nonlocal combat_act, target_act
@@ -547,7 +624,7 @@ def select_sparring_team_action(
             pass
         elif (not focus_enemy.is_stunned) and (not hold_nuke) and _try_cast(2, focus_idx):
             pass
-        elif ("Prepared Strike" not in me.active_auras) and _try_cast(3, 0):
+        elif allow_self_buff and ("Prepared Strike" not in me.active_auras) and _try_cast(3, 0):
             pass
         elif _try_cast(1, focus_idx):
             pass
@@ -563,14 +640,14 @@ def select_sparring_team_action(
     elif cls == "Battle Bard":
         if wounded_ally.hp < 0.85 * wounded_ally.max_hp and _try_cast(3, wounded_ally_idx):
             pass
-        elif ("Drums of War" not in me.active_auras) and _try_cast(1, 0):
+        elif allow_self_buff and ("Drums of War" not in me.active_auras) and _try_cast(1, 0):
             pass
         elif ("Dissonance" not in focus_enemy.active_auras) and _try_cast(4, focus_idx):
             pass
         elif _try_cast(2, focus_idx):
             pass
     elif cls == "Classic Ninja":
-        if ("Thin Air" not in me.active_auras) and me.mp >= 45.0 and _try_cast(4, 0):
+        if allow_self_buff and ("Thin Air" not in me.active_auras) and me.mp >= 45.0 and _try_cast(4, 0):
             pass
         elif ("Shadowblade" in focus_enemy.active_auras) and (not focus_enemy.is_stunned) and _try_cast(3, focus_idx):
             pass
@@ -599,28 +676,55 @@ def select_sparring_team_action(
         elif _try_cast(2, focus_idx):
             pass
 
+    # Higher-Order Safezone Reset by TacticalMacro / ReactiveCounter:
+    # Sprint back to Safezone when legally allowed & critical HP (or 1v2), forcing our RL bot to chase or reset too!
+    my_sz = "Enter0" if me.team == 0 else "Enter1"
+    one_hit_enemy = bool(same_room_enemies) and (focus_enemy.hp < 0.22 * focus_enemy.max_hp)
+    in_1v2 = (not env.is_1v1_episode) and (len(allies) == 1)
+    if (
+        archetype in ("ReactiveCounter", "TacticalMacro")
+        and me.can_enter_sz
+        and me.cell != my_sz
+        and (me.hp < 0.48 * me.max_hp or (in_1v2 and me.hp < 0.80 * me.max_hp))
+        and (not one_hit_enemy)
+    ):
+        sz_door = env._best_door_to_goal(me, my_sz)
+        if sz_door is not None:
+            dx_n, dy_n = env._door_rel_vec(me, sz_door)
+            tx, ty = _vec_to_dir_dist(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT)
+            mv = 2 if (m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 130.0) else 1
+            return TeamActionSpec(combat_act, target_act, mv, tx, ty)
+
     if me.cell != focus_enemy.cell:
         other_allies = [a for a in allies if a.ent_id != me.ent_id]
-        if other_allies and archetype in ("ReactiveCounter", "ProtectSupport"):
+        if other_allies and archetype in ("ReactiveCounter", "ProtectSupport", "TacticalMacro"):
             ally = other_allies[0]
             my_h = CELL_GRAPH_DIST.get((me.cell, "Crosslower"), 5)
             al_h = CELL_GRAPH_DIST.get((ally.cell, "Crosslower"), 5)
             b1_cell = "Morale0A" if me.team == 0 else "Morale1A"
             if me.cell == b1_cell and al_h > my_h and env.round_stall_timer < 18.0:
                 return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
-        # Authentic Non-OP PvP: team holding Mid (Crosslower) holds Mid instead of chasing into enemy B1/B2/B3,
-        # forcing the staging team to cross doors & regroup cleanly! (Push after 22s to prevent stalemate.)
-        if me.cell == "Crosslower" and env.round_stall_timer < 22.0:
+        # Chase fleeing critical enemy with Sprint!
+        enemy_fleeing = focus_enemy.can_enter_sz and focus_enemy.hp < 0.45 * focus_enemy.max_hp and hops_to_focus == 1
+        if me.cell == "Crosslower" and env.round_stall_timer < 22.0 and not enemy_fleeing:
             if abs(me.x - 488.0) > 140.0 or abs(me.y - 385.0) > 55.0:
                 tx, ty = _vec_to_dir_dist(488.0 - me.x, 385.0 - me.y)
                 return TeamActionSpec(combat_act, target_act, 1, tx, ty)
             return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
-        goal_cell = "Crosslower" if (env.round_stall_timer < 22.0 and focus_enemy.cell != me.cell) else focus_enemy.cell
+        goal_cell = (
+            focus_enemy.cell
+            if (enemy_fleeing or env.round_stall_timer >= 22.0)
+            else "Crosslower"
+        )
         door = env._best_door_to_goal(me, goal_cell)
         if door is not None:
             dx_n, dy_n = env._door_rel_vec(me, door)
             tx, ty = _vec_to_dir_dist(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT)
-            mv = 2 if (m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 150.0) else 1
+            # Conserve SP when >= 2 hops away unless chasing a fleeing enemy!
+            use_sp = m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 150.0 and (
+                enemy_fleeing or hops_to_focus <= 1 or archetype not in ("ReactiveCounter", "TacticalMacro")
+            )
+            mv = 2 if use_sp else 1
             return TeamActionSpec(combat_act, target_act, mv, tx, ty)
         return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
 
@@ -718,7 +822,7 @@ def export_weights_2v2_ts(policy: TeamEntityPointerActorCritic, out_path: Path, 
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
     lines = [
-        "// Auto-generated by sim/train_mappo_2v2.py — Unified Reactive PvP v4 Transformer MAPPO Actor Weights",
+        "// Auto-generated by sim/train_mappo_2v2.py — Unified Reactive PvP v5 Higher-Order Transformer MAPPO Actor Weights",
         f"// Meta: {meta}",
         "export interface TensorSlice { name: string; shape: number[]; offset: number; length: number; }",
         f"export const TEAM_SELF_OBS_DIM = {SELF_OBS_DIM};",
@@ -738,7 +842,7 @@ def export_weights_2v2_ts(policy: TeamEntityPointerActorCritic, out_path: Path, 
 def evaluate_policy_2v2(
     policy: TeamEntityPointerActorCritic,
     device: torch.device,
-    archetypes: Sequence[str] = ("FocusRushers", "ProtectSupport", "KiteAndPoke", "ReactiveCounter"),
+    archetypes: Sequence[str] = ("FocusRushers", "ProtectSupport", "KiteAndPoke", "ReactiveCounter", "TacticalMacro"),
     episodes_per_arch: int = 4,
     arena_colosseum: bool = True,
     colosseum_doors: bool = False,
@@ -753,6 +857,7 @@ def evaluate_policy_2v2(
     total_my_k = total_op_k = 0
     door_aligns: List[float] = []
     wall_stucks = wall_scrapes = bad_doors = 0
+    sz_resets = wasted_buffs = 0
     together_combat_ticks = total_combat_ticks = 0
     melee_in_rng_ticks = melee_same_room_ticks = 0
     same_room_stand_ticks = same_room_ticks = 0
@@ -813,13 +918,27 @@ def evaluate_policy_2v2(
                     opp = env._nearest_alive_enemy(me)
                     if me.is_alive and not me.is_stunned and opp:
                         if me.cell != opp.cell and ma > 0:
-                            door = env._best_door_to_goal(me, opp.cell)
-                            if door is not None:
-                                ddx, ddy = env._door_rel_vec(me, door)
-                                dn = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
-                                mn = math.hypot(tx, ty)
-                                if dn > 1e-3 and mn > 1e-4:
-                                    door_aligns.append((tx * ddx * FLOOR_WIDTH + ty * ddy * FLOOR_HEIGHT) / (dn * mn))
+                            mn = math.hypot(tx, ty)
+                            if mn > 1e-4:
+                                best_al = None
+                                door = env._best_door_to_goal(me, opp.cell)
+                                if door is not None:
+                                    ddx, ddy = env._door_rel_vec(me, door)
+                                    dn = math.hypot(ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT)
+                                    if dn > 1e-3:
+                                        best_al = (tx * ddx * FLOOR_WIDTH + ty * ddy * FLOOR_HEIGHT) / (dn * mn)
+                                # If legally retreating to Safezone, align against SZ door too so retreats aren't mis-scored as -1!
+                                my_sz = "Enter0" if me.team == 0 else "Enter1"
+                                if me.can_enter_sz and me.sz_reset_pending and me.cell != my_sz:
+                                    sz_d = env._best_door_to_goal(me, my_sz)
+                                    if sz_d is not None:
+                                        sdx, sdy = env._door_rel_vec(me, sz_d)
+                                        sn = math.hypot(sdx * FLOOR_WIDTH, sdy * FLOOR_HEIGHT)
+                                        if sn > 1e-3:
+                                            sz_al = (tx * sdx * FLOOR_WIDTH + ty * sdy * FLOOR_HEIGHT) / (sn * mn)
+                                            best_al = sz_al if best_al is None else max(best_al, sz_al)
+                                if best_al is not None:
+                                    door_aligns.append(best_al)
                         elif me.cell == opp.cell:
                             same_room_ticks += 1
                             if ma == 0:
@@ -848,9 +967,13 @@ def evaluate_policy_2v2(
                         wall_stucks += 1
                     elif p.cell == prev_cells[s] and p.scraped_boundary:
                         wall_scrapes += 1
-                    if p.cell != prev_cells[s] and p.cell in ("Captain0", "Captain1", "Crossupper"):
+                    if p.cell != prev_cells[s] and p.cell in ("Captain0", "Captain1", "Crossupper", "Resource0A", "Resource1A"):
                         if not any(e.is_alive and e.cell == p.cell for e in env.players if e.team != p.team):
                             bad_doors += 1
+                    if p.step_sz_reset_bonus > 0.0:
+                        sz_resets += 1
+                    if p.step_wasted_buff_pen < 0.0:
+                        wasted_buffs += 1
 
             total += 1
             my_k = info["blue_kills"] if my_team == 0 else info["red_kills"]
@@ -940,6 +1063,8 @@ def evaluate_policy_2v2(
         "wall_stuck_per_ep": wall_stucks / max(1, total),
         "wall_scrape_per_ep": wall_scrapes / max(1, total),
         "bad_door_per_ep": bad_doors / max(1, total),
+        "sz_resets": float(sz_resets),
+        "wasted_buffs": float(wasted_buffs),
         **{f"wr_{k}": v for k, v in per_arch_wr.items()},
         **cls_wrs,
     }
@@ -948,6 +1073,39 @@ def evaluate_policy_2v2(
 # ==============================================================================
 # 6. CTDE MAPPO v4 TRAINING LOOP (50/50 BLUE+RED + PFSP SELF-PLAY LEAGUE)
 # ==============================================================================
+def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor]) -> None:
+    """Loads actor weights verbatim, expanding self_encoder/entity_encoder input columns via tiny-std padding."""
+    cur = policy.state_dict()
+    new_sd: Dict[str, torch.Tensor] = {}
+    expanded: List[str] = []
+    fresh: List[str] = []
+    for k, target_t in cur.items():
+        if k not in sd:
+            new_sd[k] = target_t
+            fresh.append(k)
+            continue
+        src_t = sd[k].to(device=target_t.device, dtype=target_t.dtype)
+        if src_t.shape == target_t.shape:
+            new_sd[k] = src_t
+        elif (
+            k in ("self_encoder.0.weight", "entity_encoder.0.weight")
+            and src_t.ndim == 2
+            and src_t.shape[0] == target_t.shape[0]
+            and src_t.shape[1] < target_t.shape[1]
+        ):
+            merged = target_t.clone()
+            with torch.no_grad():
+                merged[:, src_t.shape[1]:].zero_()
+                merged[:, :src_t.shape[1]] = src_t
+            new_sd[k] = merged
+            expanded.append(f"{k}:{tuple(src_t.shape)}->{tuple(target_t.shape)}")
+        else:
+            new_sd[k] = target_t
+            fresh.append(k)
+    policy.load_state_dict(new_sd, strict=True)
+    print(f"[✓] Warmstart loaded: expanded={expanded} | fresh_critic/new={len(fresh)}")
+
+
 def train_mappo_2v2(args: argparse.Namespace) -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -961,10 +1119,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         team_size=team_size, hidden_dim=args.hidden_dim, embed_dim=args.embed_dim
     ).to(device)
     if args.warmstart and Path(args.warmstart).exists():
-        ckpt = torch.load(args.warmstart, map_location=device)
+        ckpt = torch.load(args.warmstart, map_location=device, weights_only=False)
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        policy.load_state_dict(sd, strict=True)
-        print(f"[✓] Loaded warmstart checkpoint: {args.warmstart}")
+        load_warmstart_compatible(policy, sd)
+        print(f"[✓] Warmstart source: {args.warmstart}")
     elif globals().get("BASE_WEIGHTS_B64"):
         import zlib
         raw_bytes = base64.b64decode(globals()["BASE_WEIGHTS_B64"])
@@ -972,7 +1130,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             raw_bytes = zlib.decompress(raw_bytes)
         except zlib.error:
             pass
-        ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device)
+        ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device, weights_only=False)
         sd_raw = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
         sd = {}
         for k, v in sd_raw.items():
@@ -982,8 +1140,8 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 sd[k] = v.float()
             else:
                 sd[k] = v
-        policy.load_state_dict(sd, strict=True)
-        print(f"[✓] Loaded embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
+        load_warmstart_compatible(policy, sd)
+        print(f"[✓] Embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
 
     if args.reset_door_weights:
         with torch.no_grad():
@@ -1000,14 +1158,18 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             policy.dy_head.bias.mul_(sc)
         print(f"[✓] Softened dx_head & dy_head logits by {args.soften_move_heads:.2f}x to revive dx=0 / ±45 bins")
 
-    # 3x LR for sparse per-class combat_head
-    combat_params = list(policy.combat_head.parameters())
-    combat_ids = {id(p) for p in combat_params}
-    base_params = [p for p in policy.parameters() if id(p) not in combat_ids]
+    # 3x LR for sparse per-class combat_head AND entity-pointer target heads!
+    boost_params = (
+        list(policy.combat_head.parameters())
+        + list(policy.target_query.parameters())
+        + list(policy.target_key_proj.parameters())
+    )
+    boost_ids = {id(p) for p in boost_params}
+    base_params = [p for p in policy.parameters() if id(p) not in boost_ids]
     optimizer = optim.Adam(
         [
             {"params": base_params, "lr": args.lr, "lr_mult": 1.0},
-            {"params": combat_params, "lr": args.lr * 3.0, "lr_mult": 3.0},
+            {"params": boost_params, "lr": args.lr * 3.0, "lr_mult": 3.0},
         ],
         eps=1e-5,
     )
@@ -1048,10 +1210,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     red_fixed = [resolve_class_name(x) for x in args.red_comp.split(",")] if args.red_comp else None
 
     archetypes = [
-        "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke",
-        "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter",
-        "FocusRushers", "FocusRushers", "FocusRushers", "FocusRushers",
-        "ProtectSupport", "ProtectSupport", "ProtectSupport", "ProtectSupport",
+        "TacticalMacro", "TacticalMacro", "TacticalMacro", "TacticalMacro", "TacticalMacro",
+        "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter", "ReactiveCounter",
+        "KiteAndPoke", "KiteAndPoke", "KiteAndPoke", "KiteAndPoke",
+        "FocusRushers", "FocusRushers", "FocusRushers",
+        "ProtectSupport", "ProtectSupport", "ProtectSupport",
     ]
     envs: List[BludrutTeamEnv] = []
     env_modes: List[str] = []
@@ -1084,6 +1247,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     n_tgt = 1 + n_slots
 
     h_me = torch.zeros(1, B, args.hidden_dim, device=device)
+    hc_me = torch.zeros(1, B, args.hidden_dim, device=device)
     h_opp = torch.zeros(1, B, args.hidden_dim, device=device)
     prev_dones = np.zeros(B, dtype=np.float32)
 
@@ -1103,21 +1267,22 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     buf_done = np.zeros((B, T), dtype=np.float32)
     buf_active = np.zeros((B, T), dtype=np.float32)
     buf_h_init = np.zeros((B, args.hidden_dim), dtype=np.float32)
+    buf_hc_init = np.zeros((B, args.hidden_dim), dtype=np.float32)
 
     best_score = -1.0
     t_start = time.time()
     recent_wins: deque = deque(maxlen=150)
 
     stage_name = (
-        "Stage1-Colosseum-v4"
+        "Stage1-Colosseum-v5"
         if (args.arena_colosseum and not args.colosseum_doors)
-        else ("Stage2-Doors-v4" if args.arena_colosseum else "Stage3-FullMap-v4")
+        else ("Stage2-Doors-v5" if args.arena_colosseum else "Stage3-FullMap-v5")
     )
     n_params = sum(p.numel() for p in policy.parameters())
     print(
-        f"[MAPPO v4 Transformer+Cartesian] {stage_name} | device={device} | params={n_params:,} | "
-        f"envs={args.num_envs} (B={B}) | T={T} chunk={args.chunk_len} | updates={args.num_updates} | "
-        f"kills={args.target_kills} rng={args.weapon_rng} prob_1v1={args.prob_1v1:.2f} sp={args.selfplay_prob:.2f}"
+        f"[MAPPO v5 LongHorizon+RecCritic] {stage_name} | device={device} | params={n_params:,} | "
+        f"envs={args.num_envs} (B={B}) | T={T} chunk={args.chunk_len} | gamma={args.gamma:.4f} lam={args.gae_lambda:.3f} | "
+        f"updates={args.num_updates} | kills={args.target_kills} rng={args.weapon_rng} prob_1v1={args.prob_1v1:.2f} sp={args.selfplay_prob:.2f}"
     )
 
     for upd in range(1, args.num_updates + 1):
@@ -1144,6 +1309,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 opp_policy.eval()
 
         buf_h_init[:] = h_me[0].detach().cpu().numpy()
+        buf_hc_init[:] = hc_me[0].detach().cpu().numpy()
 
         # ---------------- ROLLOUT COLLECTION (50/50 BLUE+RED) ----------------
         policy.eval()
@@ -1173,13 +1339,14 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 buf_done[:, t] = prev_dones
 
                 d_t = torch.tensor(prev_dones, dtype=torch.float32, device=device).unsqueeze(1)
-                c_a, t_a, m_a, dx_a, dy_a, logp, _, val, h_me = policy.get_action_and_value(
+                c_a, t_a, m_a, dx_a, dy_a, logp, _, val, h_me, hc_me = policy.get_action_and_value(
                     torch.tensor(cur_obs, device=device).unsqueeze(1),
                     h_me,
                     torch.tensor(cur_cm, device=device).unsqueeze(1),
                     torch.tensor(cur_tm, device=device).unsqueeze(1),
                     torch.tensor(cur_mm, device=device).unsqueeze(1),
                     torch.tensor(cur_cobs, device=device).unsqueeze(1),
+                    hc_in=hc_me,
                     dones=d_t,
                 )
 
@@ -1283,13 +1450,17 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         cobs_envs[ei] = n_cobs
                 prev_dones = next_dones
 
-            # Bootstrap value
+            # Bootstrap value (Recurrent Attention CTDE Critic)
             last_cobs = np.empty((B, critic_dim), dtype=np.float32)
             for ei in range(args.num_envs):
                 my_off = 0 if env_agent_team[ei] == 0 else team_size
                 for s in range(team_size):
                     last_cobs[ei * team_size + s] = cobs_envs[ei][my_off + s]
-            next_val = policy.critic(torch.tensor(last_cobs, device=device)).squeeze(-1).cpu().numpy()
+            d_last = torch.tensor(prev_dones, dtype=torch.float32, device=device).unsqueeze(1)
+            next_val_t, _ = policy.encode_critic(
+                torch.tensor(last_cobs, device=device).unsqueeze(1), hc_me, d_last
+            )
+            next_val = next_val_t[:, 0].cpu().numpy()
 
         # ---------------- GAE COMPUTATION (WITH VALUE NORMALIZATION) ----------------
         denorm_val = val_norm.denormalize(buf_val)
@@ -1325,14 +1496,19 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
 
         with torch.no_grad():
             chunk_h = torch.zeros((B, n_chunks_per_stream, args.hidden_dim), device=device)
+            chunk_hc = torch.zeros((B, n_chunks_per_stream, args.hidden_dim), device=device)
             h_cur = torch.tensor(buf_h_init, device=device).unsqueeze(0)
+            hc_cur = torch.tensor(buf_hc_init, device=device).unsqueeze(0)
             for ci in range(n_chunks_per_stream):
                 chunk_h[:, ci] = h_cur[0]
+                chunk_hc[:, ci] = hc_cur[0]
                 t0, t1 = ci * chunk_len, (ci + 1) * chunk_len
+                d_slice = torch.tensor(buf_done[:, t0:t1], device=device)
                 _, _, h_cur = policy.encode_backbone(
-                    torch.tensor(buf_obs[:, t0:t1], device=device),
-                    h_cur,
-                    torch.tensor(buf_done[:, t0:t1], device=device),
+                    torch.tensor(buf_obs[:, t0:t1], device=device), h_cur, d_slice,
+                )
+                _, hc_cur = policy.encode_critic(
+                    torch.tensor(buf_cobs[:, t0:t1], device=device), hc_cur, d_slice,
                 )
 
         N_seq = B * n_chunks_per_stream
@@ -1353,6 +1529,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         s_done = torch.tensor(buf_done.reshape(N_seq, chunk_len), device=device)
         s_active = torch.tensor(buf_active.reshape(N_seq, chunk_len), device=device)
         s_h = chunk_h.reshape(N_seq, args.hidden_dim)
+        s_hc = chunk_hc.reshape(N_seq, args.hidden_dim)
 
         mb_size = max(1, N_seq // args.num_minibatches)
         approx_kl_val = pg_loss_val = vf_loss_val = ent_val = 0.0
@@ -1362,9 +1539,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             perm = torch.randperm(N_seq, device=device)
             for start in range(0, N_seq, mb_size):
                 idx = perm[start:start + mb_size]
-                _, _, _, _, _, new_lp, ent, new_val, _ = policy.get_action_and_value(
+                _, _, _, _, _, new_lp, ent, new_val, _, _ = policy.get_action_and_value(
                     s_obs[idx], s_h[idx].unsqueeze(0),
                     s_cm[idx], s_tm[idx], s_mm[idx], s_cobs[idx],
+                    hc_in=s_hc[idx].unsqueeze(0),
                     c_act=s_ca[idx], t_act=s_ta[idx], m_act=s_ma[idx],
                     dx_act=s_dx[idx], dy_act=s_dy[idx], dones=s_done[idx],
                 )
@@ -1443,13 +1621,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 f"  [EVAL U{upd}] 2v2={ev['mean_wr']*100:.1f}% (B={ev['blue_wr']*100:.0f}%/R={ev['red_wr']*100:.0f}%) "
                 f"Min={ev['min_wr']*100:.1f}% 1v1={ev['wr_1v1']*100:.0f}% "
                 f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% "
-                f"KP={ev['wr_KiteAndPoke']*100:.0f}% RC={ev['wr_ReactiveCounter']*100:.0f}%) | "
+                f"KP={ev['wr_KiteAndPoke']*100:.0f}% RC={ev['wr_ReactiveCounter']*100:.0f}% "
+                f"TM={ev.get('wr_TacticalMacro', 0.0)*100:.0f}%) | "
                 f"Cls(W={ev['cwr_Battle Warrior']*100:.0f}% B={ev['cwr_Battle Bard']*100:.0f}% "
                 f"N={ev['cwr_Classic Ninja']*100:.0f}% D={ev['cwr_Classic Defender']*100:.0f}% "
                 f"DL={ev['cwr_Classic Dragonlord']*100:.0f}%) | "
                 f"Tog={ev['together_pct']*100:.0f}% MelRng={ev['melee_in_rng_pct']*100:.0f}% Stand={ev['stand_pct']*100:.0f}% | "
                 f"Door={ev['door_align']:+.2f} Stuck={ev['wall_stuck_per_ep']:.1f} "
-                f"Scrape={ev['wall_scrape_per_ep']:.1f} BadDoor={ev['bad_door_per_ep']:.1f}",
+                f"Scrape={ev['wall_scrape_per_ep']:.1f} BadDoor={ev['bad_door_per_ep']:.1f} "
+                f"SzRet={int(ev.get('sz_resets', 0))} WstBuf={int(ev.get('wasted_buffs', 0))}",
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
@@ -1463,7 +1643,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="CTDE MAPPO v4 Transformer+Cartesian Trainer (Unified 1v1+2v2)")
+    p = argparse.ArgumentParser(description="CTDE MAPPO v5 Higher-Order Transformer+Cartesian Trainer (Unified 1v1+2v2)")
     p.add_argument("--num-envs", type=int, default=24)
     p.add_argument("--rollout-steps", type=int, default=256)
     p.add_argument("--chunk-len", type=int, default=64)
@@ -1475,8 +1655,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--prob-1v1", type=float, default=0.30)
     p.add_argument("--weapon-rng", type=str, default="stable", choices=["stable", "unstable"])
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--gamma", type=float, default=0.995)
-    p.add_argument("--gae-lambda", type=float, default=0.95)
+    p.add_argument("--gamma", type=float, default=0.998)
+    p.add_argument("--gae-lambda", type=float, default=0.975)
     p.add_argument("--clip-coef", type=float, default=0.2)
     p.add_argument("--vf-coef", type=float, default=0.5)
     p.add_argument("--ent-coef", type=float, default=0.010)

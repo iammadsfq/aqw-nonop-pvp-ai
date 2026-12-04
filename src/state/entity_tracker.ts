@@ -49,6 +49,8 @@ export interface TrackedEntity {
   tauntSourceName: string; // Deprecated (Taunt has no effect in AQW PvP)
   className: string;
   roleCategory: number;  // 0 = DPS/Warrior, 1 = Healer, 2 = Bard/Support
+  thinAirStacks: number; // Classic Ninja Thin Air stacks (0..6, +0.05 dodge per stack)
+  respawnTimer: number;  // Remaining respawn countdown in seconds (10s on death -> 0s on respawn)
   timeSinceLastAction: number;
   lastSeenTs: number;
 }
@@ -111,6 +113,9 @@ export class EntityTracker {
   private selfBaseInDmgMult: number = 1.0;
   private selfBaseOutDmgMult: number = 1.0;
   private hasSelfStuStats: boolean = false;
+  // v5 Non-OP Round Lifecycle & Safezone Reset Lock (1:1 with sim/bludrut_team_env.py)
+  private selfCanEnterSz: boolean = false;
+  private roundActive: boolean = true;
 
   constructor() {
     this.initListeners();
@@ -238,6 +243,8 @@ export class EntityTracker {
     this.lastServerSpTs = Date.now();
     this.lastLocalSprintTs = 0;
     this.lastCombatTs = 0;
+    this.selfCanEnterSz = false;
+    this.roundActive = true;
 
     if (typeof dataObj.pvpTeam === "number") {
       this.myPvpTeam = dataObj.pvpTeam;
@@ -264,6 +271,7 @@ export class EntityTracker {
         if (uo.strClassName) {
           ent.className = String(uo.strClassName);
           ent.roleCategory = this.resolveRoleCategory(ent.className);
+          this.recalculateAuras(ent);
         }
         if (typeof uo.intHPMax === "number" && uo.intHPMax > 0) ent.maxHp = uo.intHPMax;
         if (typeof uo.intHP === "number") {
@@ -298,6 +306,7 @@ export class EntityTracker {
     if (data.strClassName) {
       ent.className = String(data.strClassName);
       ent.roleCategory = this.resolveRoleCategory(ent.className);
+      this.recalculateAuras(ent);
     }
   }
 
@@ -316,6 +325,7 @@ export class EntityTracker {
       if (entry.data.strClassName) {
         ent.className = String(entry.data.strClassName);
         ent.roleCategory = this.resolveRoleCategory(ent.className);
+        this.recalculateAuras(ent);
       }
     }
   }
@@ -359,13 +369,17 @@ export class EntityTracker {
   }
 
   private handleCt(dataObj: any): void {
+    let anyPvpDmg = false;
     // 1. Health/Resource updates & Deteksi Kematian Universal
     if (dataObj.p && typeof dataObj.p === "object") {
       for (const [uName, vObj] of Object.entries<any>(dataObj.p)) {
         if (this.isMonsterIdentifier(uName)) continue;
 
-        const ent = this.getOrCreateEntity(uName.toLowerCase());
+        const uLower = uName.toLowerCase();
+        const ent = this.getOrCreateEntity(uLower);
         ent.lastSeenTs = Date.now();
+        const wasAlive = ent.alive;
+        let nextAlive = ent.alive;
 
         if (typeof vObj.intHPMax === "number" && vObj.intHPMax > 0) {
           ent.maxHp = vObj.intHPMax;
@@ -374,14 +388,23 @@ export class EntityTracker {
           const prevHp = ent.currentHp;
           ent.currentHp = Math.max(0, vObj.intHP);
           ent.hp_norm = ent.maxHp > 0 ? Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp)) : 0.0;
-          ent.alive = ent.currentHp > 0;
-          if (uName.toLowerCase() === this.myUsername && ent.currentHp < prevHp) {
-            this.lastCombatTs = Date.now();
+          nextAlive = ent.currentHp > 0;
+          if (ent.currentHp < prevHp) {
+            anyPvpDmg = true;
+            if (uLower === this.myUsername) {
+              this.lastCombatTs = Date.now();
+            }
+            // Classic Ninja Thin Air: +5% dodge per incoming hit (cap 6 stacks = +30%)
+            if (ent.activeAuras.has("thin air") && ent.thinAirStacks < 6) {
+              ent.thinAirStacks += 1;
+              this.recalculateAuras(ent);
+            }
           }
         }
         if (typeof vObj.intState === "number") {
-          ent.alive = vObj.intState !== 0;
+          nextAlive = vObj.intState !== 0;
         }
+        this.applyAliveTransition(ent, wasAlive, nextAlive);
         if (!ent.alive) {
           ent.currentHp = 0;
           ent.shieldHp = 0;
@@ -389,6 +412,7 @@ export class EntityTracker {
           ent.hardCcRem = 0.0;
           ent.isStunned = false;
           ent.tauntSourceName = "";
+          ent.thinAirStacks = 0;
           ent.activeAuras.clear();
           this.recalculateAuras(ent);
         }
@@ -401,7 +425,7 @@ export class EntityTracker {
         if (typeof vObj.intSP === "number") {
           const spVal = Math.min(100, Math.max(0, vObj.intSP));
           ent.sp_norm = spVal / 100.0;
-          if (uName.toLowerCase() === this.myUsername) {
+          if (uLower === this.myUsername) {
             this.serverSp = spVal;
             this.lastServerSpTs = Date.now();
           }
@@ -421,14 +445,24 @@ export class EntityTracker {
       const hits = Array.isArray(s.a) ? s.a : [];
       for (const h of hits) {
         const tgt = this.resolveTargetName(String(h?.tInf ?? ""));
-        if (
-          this.myUsername &&
-          caster &&
-          tgt &&
-          caster !== tgt &&
-          (caster === this.myUsername || tgt === this.myUsername)
-        ) {
-          this.lastCombatTs = Date.now();
+        if (caster && tgt && caster !== tgt) {
+          anyPvpDmg = true;
+          if (this.myUsername && (caster === this.myUsername || tgt === this.myUsername)) {
+            this.lastCombatTs = Date.now();
+          }
+        }
+      }
+    }
+
+    // New round starts when all players are alive again and combat resumes (1:1 with sim/bludrut_team_env.py)
+    if (anyPvpDmg && !this.roundActive) {
+      const trackedPlayers = Array.from(this.entities.values()).filter((e) => e.pvpTeam !== -1);
+      if (trackedPlayers.length > 0 && trackedPlayers.every((e) => e.alive)) {
+        this.roundActive = true;
+        const selfEnt = this.entities.get(this.myUsername);
+        const selfCell = (selfEnt?.cell || "").toLowerCase();
+        if (selfCell !== "enter0" && selfCell !== "enter1") {
+          this.selfCanEnterSz = false;
         }
       }
     }
@@ -462,6 +496,7 @@ export class EntityTracker {
         const nam = String(a.nam ?? "").toLowerCase();
         if (isRemove) {
           ent.activeAuras.delete(nam);
+          if (nam === "thin air") ent.thinAirStacks = 0;
         } else {
           const meta = STATIC_AURA_CATALOG[nam];
           const cat = String(a.cat ?? meta?.cat ?? "").toLowerCase();
@@ -471,6 +506,8 @@ export class EntityTracker {
             ent.shieldHp = Math.max(ent.shieldHp, a.val);
           } else if (typeof a.val === "number" && nam === "prepared strike" && a.val > 1.0) {
             outDelta = a.val - 1.0;
+          } else if (nam === "thin air" && !ent.activeAuras.has("thin air")) {
+            ent.thinAirStacks = 1;
           }
           const inDelta = meta?.inDmgDelta;
           const srcName = this.resolveTargetName(String(aEntry.cInf ?? "")) ?? undefined;
@@ -518,11 +555,13 @@ export class EntityTracker {
       ent.className = String(o.strClassName);
       ent.roleCategory = this.resolveRoleCategory(ent.className);
     }
+    const wasAlive = ent.alive;
+    let nextAlive = ent.alive;
     if (typeof o.intHPMax === "number" && o.intHPMax > 0) ent.maxHp = o.intHPMax;
     if (typeof o.intHP === "number") {
       ent.currentHp = Math.max(0, o.intHP);
       ent.hp_norm = ent.maxHp > 0 ? Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp)) : 0.0;
-      ent.alive = ent.currentHp > 0;
+      nextAlive = ent.currentHp > 0;
     }
     if (typeof o.intMP === "number") {
       ent.mp_norm = Math.min(1.0, Math.max(0.0, o.intMP / 100.0));
@@ -535,7 +574,9 @@ export class EntityTracker {
         this.lastServerSpTs = Date.now();
       }
     }
-    if (typeof o.intState === "number") ent.alive = o.intState !== 0;
+    if (typeof o.intState === "number") nextAlive = o.intState !== 0;
+    this.applyAliveTransition(ent, wasAlive, nextAlive);
+    if (o.strClassName) this.recalculateAuras(ent);
   }
 
   private parseRawUotls(raw: string): void {
@@ -548,6 +589,8 @@ export class EntityTracker {
 
     const ent = this.getOrCreateEntity(uName);
     ent.lastSeenTs = Date.now();
+    const wasAlive = ent.alive;
+    let nextAlive = ent.alive;
 
     const kvPairs = payload.split(",");
     for (const pair of kvPairs) {
@@ -556,7 +599,7 @@ export class EntityTracker {
 
       if (k === "strFrame") ent.cell = v;
       if (k === "strPad" && v === "Spawn" && !ent.alive) {
-        ent.alive = true;
+        nextAlive = true;
         ent.currentHp = ent.maxHp;
         ent.hp_norm = 1.0;
       }
@@ -565,7 +608,7 @@ export class EntityTracker {
       if (k === "intHP") {
         ent.currentHp = Number(v);
         ent.hp_norm = ent.maxHp > 0 ? Math.min(1.0, Math.max(0.0, ent.currentHp / ent.maxHp)) : 0.0;
-        ent.alive = ent.currentHp > 0;
+        nextAlive = ent.currentHp > 0;
       }
       if (k === "intSP") {
         const spVal = Math.min(100, Math.max(0, Number(v)));
@@ -576,6 +619,7 @@ export class EntityTracker {
         }
       }
     }
+    this.applyAliveTransition(ent, wasAlive, nextAlive);
   }
 
   // ==========================================
@@ -624,12 +668,34 @@ export class EntityTracker {
     }
   }
 
-  private getClassBaseMults(className: string): { baseIn: number; baseOut: number } {
+  private getClassBaseMults(className: string): { baseIn: number; baseOut: number; baseDodge: number } {
     const c = (className || "").toLowerCase();
-    if (c.includes("warrior")) return { baseIn: 0.9, baseOut: 1.1 };
-    if (c.includes("dragonlord")) return { baseIn: 0.9, baseOut: 1.15 };
-    if (c.includes("healer")) return { baseIn: 0.9, baseOut: 1.0 };
-    return { baseIn: 1.0, baseOut: 1.0 };
+    if (c.includes("warrior")) return { baseIn: 0.9, baseOut: 1.1, baseDodge: 0.2253 };
+    if (c.includes("dragonlord")) return { baseIn: 0.9, baseOut: 1.15, baseDodge: 0.2447 };
+    if (c.includes("healer")) return { baseIn: 0.9, baseOut: 1.0, baseDodge: 0.1754 };
+    if (c.includes("bard")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.205 };
+    if (c.includes("ninja")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.4136 };
+    if (c.includes("defender")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2251 };
+    return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2253 };
+  }
+
+  private applyAliveTransition(ent: TrackedEntity, wasAlive: boolean, nextAlive: boolean): void {
+    ent.alive = nextAlive;
+    if (wasAlive && !nextAlive) {
+      ent.respawnTimer = 10.0;
+      ent.thinAirStacks = 0;
+      this.roundActive = false;
+      if (this.myUsername && ent.username === this.myUsername) {
+        this.selfCanEnterSz = false;
+      } else {
+        const selfEnt = this.entities.get(this.myUsername);
+        if (!selfEnt || selfEnt.alive) {
+          this.selfCanEnterSz = true;
+        }
+      }
+    } else if (!wasAlive && nextAlive) {
+      ent.respawnTimer = 0.0;
+    }
   }
 
   private recalculateAuras(ent: TrackedEntity): void {
@@ -655,10 +721,18 @@ export class EntityTracker {
     if (!ent.activeAuras.has("safeguard")) {
       ent.shieldHp = 0;
     }
+    if (!ent.activeAuras.has("thin air")) {
+      ent.thinAirStacks = 0;
+    } else if (ent.thinAirStacks <= 0) {
+      ent.thinAirStacks = 1;
+    }
 
     // Additive stacking verified against server `stu` packets (e.g. Warrior 0.9 + On Guard -0.50 = 0.40)
     ent.stats.outDmgMult = Math.max(0.1, baseOut + sumOutDelta);
     ent.stats.inDmgMult = Math.max(0.1, baseIn + sumInDelta);
+    if (!isSelf || !this.hasSelfStuStats) {
+      ent.stats.dodgeRate = Math.min(0.86, Math.max(0.0, clsBase.baseDodge + 0.05 * ent.thinAirStacks));
+    }
     ent.isStunned = isStunned;
     ent.hardCcRem = maxCc;
     ent.tauntSourceName = "";
@@ -702,6 +776,8 @@ export class EntityTracker {
         tauntSourceName: "",
         className: "",
         roleCategory: 0,
+        thinAirStacks: 0,
+        respawnTimer: 0.0,
         timeSinceLastAction: 0.0,
         lastSeenTs: Date.now(),
       };
@@ -781,7 +857,9 @@ export class EntityTracker {
           ent.mp_norm = Math.min(1.0, Math.max(0.0, p.mp / 100.0));
         }
         if (typeof p.state === "number") {
-          ent.alive = p.state !== 0 && ent.currentHp > 0;
+          const wasOtherAlive = ent.alive;
+          const nextOtherAlive = p.state !== 0 && ent.currentHp > 0;
+          this.applyAliveTransition(ent, wasOtherAlive, nextOtherAlive);
         }
         if (ent.pvpTeam === -1) {
           const lastProbe = this.lastTeamProbeTs.get(uName) ?? 0;
@@ -862,6 +940,12 @@ export class EntityTracker {
         ent.stats.dodgeRate = this.selfLocalStats.dodgeRate;
         ent.stats.haste = this.selfLocalStats.haste;
 
+        const prevSelfCell = (ent.prevCell || "").toLowerCase();
+        const curSelfCell = (bot.player.cell || "").toLowerCase();
+        // Official Non-OP rule: stepping out of Safezone re-locks Safezone entry!
+        if ((prevSelfCell === "enter0" || prevSelfCell === "enter1") && curSelfCell !== "enter0" && curSelfCell !== "enter1") {
+          this.selfCanEnterSz = false;
+        }
         ent.cell = bot.player.cell;
         ent.x = bot.player.x;
         ent.y = bot.player.y;
@@ -873,7 +957,8 @@ export class EntityTracker {
         const inCombat = this.getInCombat();
         const safeSp = this.getSafeSelfSp(inCombat);
         ent.sp_norm = Math.min(1.0, Math.max(0.0, safeSp / 100.0));
-        ent.alive = bot.player.alive;
+        const wasSelfAlive = ent.alive;
+        this.applyAliveTransition(ent, wasSelfAlive, Boolean(bot.player.alive));
         if (!ent.alive) {
           this.serverSp = 100;
           this.lastServerSpTs = Date.now();
@@ -884,11 +969,18 @@ export class EntityTracker {
         ent.lastSeenTs = Date.now();
       }
 
+      if (!ent.alive) {
+        ent.respawnTimer = Math.max(0.0, ent.respawnTimer - dtSec);
+      } else {
+        ent.respawnTimer = 0.0;
+      }
+
       let auraChanged = false;
       for (const [nam, aura] of ent.activeAuras.entries()) {
         aura.durationRem -= dtSec;
         if (aura.durationRem <= 0) {
           ent.activeAuras.delete(nam);
+          if (nam === "thin air") ent.thinAirStacks = 0;
           auraChanged = true;
         }
       }
@@ -920,6 +1012,22 @@ export class EntityTracker {
       ent.prevY = ent.y;
       ent.prevCell = ent.cell;
     }
+
+    // Active round same-cell enemy engagement clears SZ permission (1:1 with sim/bludrut_team_env.py)
+    if (this.roundActive && this.selfCanEnterSz) {
+      const selfEnt = this.entities.get(this.myUsername);
+      if (selfEnt && selfEnt.alive && this.getSameCellOpponent()) {
+        this.selfCanEnterSz = false;
+      }
+    }
+  }
+
+  public getCanEnterSz(): boolean {
+    return this.selfCanEnterSz;
+  }
+
+  public setCanEnterSzForTest(val: boolean): void {
+    this.selfCanEnterSz = val;
   }
 
   public getConfirmedSkillTs(skillIndex: number): number {
