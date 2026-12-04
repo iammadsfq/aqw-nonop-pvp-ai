@@ -772,6 +772,8 @@ class BludrutTeamEnv:
                             p.reset(c, px, py)
                             p.hp = p.max_hp * self.rng.uniform(0.16, 0.45)
                             p.sp = self.rng.uniform(60.0, 100.0)
+                            p.in_combat = True
+                            p.time_since_combat = 0.0
                             p.can_enter_sz = True
                             p.sz_reset_pending = True
                             p.touched_mid = True
@@ -974,15 +976,8 @@ class BludrutTeamEnv:
 
         class_oh = [1.0 if i == me.profile.class_id else 0.0 for i in range(NUM_CLASSES)]
 
-        # v5 Higher-Order Strategic Self Sensors [43..49]
-        my_sz = "Enter0" if me.team == 0 else "Enter1"
-        if me.cell != my_sz:
-            sz_door = self._best_door_to_goal(me, my_sz)
-            sz_dx, sz_dy = self._door_rel_vec(me, sz_door) if sz_door else (0.0, 0.0)
-            sz_hops = min(1.0, CELL_GRAPH_DIST.get((me.cell, my_sz), 5) / 5.0)
-        else:
-            sz_dx, sz_dy, sz_hops = 0.0, 0.0, 0.0
-
+        # v5.2 Higher-Order Strategic Self Sensors [43..49]
+        # Compute alive_diff first, then gate sz_door by can_enter_sz * urgency so normal forward navigation has ZERO interference!
         ally_respawn_frac = 0.0
         enemy_respawn_frac = 0.0
         my_alive_cnt = 0
@@ -1001,6 +996,26 @@ class BludrutTeamEnv:
                 else:
                     enemy_respawn_frac = max(enemy_respawn_frac, _clamp(p.respawn_timer / self.RESPAWN_DELAY, 0.0, 1.0))
         alive_diff = _clamp((my_alive_cnt - opp_alive_cnt) / 2.0, -1.0, 1.0)
+
+        my_sz = "Enter0" if me.team == 0 else "Enter1"
+        hp_frac_self = me.hp / max(1.0, me.max_hp)
+        if me.can_enter_sz and me.cell != my_sz:
+            sz_gate = max(
+                _clamp((0.65 - hp_frac_self) / 0.40, 0.0, 1.0),
+                0.85 if (alive_diff < 0.0 and hp_frac_self < 0.70) else 0.0,
+            )
+            if sz_gate > 0.0:
+                sz_door = self._best_door_to_goal(me, my_sz)
+                raw_sz_dx, raw_sz_dy = self._door_rel_vec(me, sz_door) if sz_door else (0.0, 0.0)
+                avg_dx = 0.5 * (mid_dx + opp_dx)
+                avg_dy = 0.5 * (mid_dy + opp_dy)
+                sz_dx = _clamp((raw_sz_dx - avg_dx) * sz_gate, -1.0, 1.0)
+                sz_dy = _clamp((raw_sz_dy - avg_dy) * sz_gate, -1.0, 1.0)
+                sz_hops = min(1.0, CELL_GRAPH_DIST.get((me.cell, my_sz), 5) / 5.0)
+            else:
+                sz_dx, sz_dy, sz_hops = 0.0, 0.0, 0.0
+        else:
+            sz_dx, sz_dy, sz_hops = 0.0, 0.0, 0.0
 
         return [
             me.hp / me.max_hp,
@@ -1869,7 +1884,7 @@ class BludrutTeamEnv:
                 )
             elif skill.aura_name == "Thin Air":
                 if hops_opp_now >= 2:
-                    atk.step_wasted_buff_pen -= 1.50
+                    atk.step_wasted_buff_pen -= 2.50
                 if "Thin Air" not in atk.active_auras:
                     # Starts immediately with +5% dodge & +5% haste on cast (verified in stu), +5% per hit taken
                     atk.active_auras["Thin Air"] = TeamAura(
@@ -2101,14 +2116,16 @@ class BludrutTeamEnv:
             ratio = 0.0
         elif cell == "Crossupper":
             ratio = -0.3
-        elif cell in ("Enter0", "Enter1", "Captain0", "Captain1", "Resource0B", "Resource1B"):
+        elif cell in ("Enter0", "Enter1"):
+            ratio = -1.5
+        elif cell in ("Captain0", "Captain1", "Resource0B", "Resource1B"):
             ratio = -5.0
         elif cell in ("Resource0A", "Resource1A"):
             ratio = -2.0
         elif cell == f"Morale{my_side}C":
-            ratio = -4.0
+            ratio = -1.2
         elif cell == f"Morale{my_side}B":
-            ratio = -3.0
+            ratio = -0.9
         elif cell == f"Morale{my_side}A":
             ratio = -0.5 if e_dist <= 1 else -2.0
         elif cell == f"Morale{opp_side}A":
@@ -2191,7 +2208,7 @@ class BludrutTeamEnv:
 
         # Sprint conservation: penalize wasting 50 SP in empty back-rooms (hops>=2) when NOT escaping SZ and NOT far-regrouping!
         if me.step_sprint_started and prev_opp_hops >= 2 and (not me.can_enter_sz) and (not is_far_lagging):
-            r_reg -= 0.80
+            r_reg -= 2.50
 
         # Determine legal low-HP / 1v2 Safezone retreat intent up front (shared cleanly between r_idle & r_nav!)
         nearest_e = self._nearest_alive_enemy(me)

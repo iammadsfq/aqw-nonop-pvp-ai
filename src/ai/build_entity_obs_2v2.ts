@@ -330,18 +330,7 @@ export function buildTeamEntityObservation2v2(
     obs[37 + c] = c === selfCid ? 1.0 : 0.0;
   }
 
-  // v5 Higher-Order Strategic Self Sensors [43..49] (1:1 with sim/bludrut_team_env.py)
-  const mySz = self.pvpTeam === 1 ? "Enter1" : "Enter0";
-  let szDx = 0.0;
-  let szDy = 0.0;
-  let szHops = 0.0;
-  if (myCell.toLowerCase() !== mySz.toLowerCase()) {
-    const szDoor = bestDoorToGoal(myCell, self.pvpTeam, mySz);
-    if (szDoor) {
-      [szDx, szDy] = doorRelVec(myCell, myX, myY, szDoor, true);
-    }
-    szHops = Math.min(1.0, getGraphHops(myCell, mySz) / 5.0);
-  }
+  // v5.2 Higher-Order Strategic Self Sensors [43..49] (1:1 with sim/bludrut_team_env.py)
   let allyRespawnFrac = 0.0;
   let enemyRespawnFrac = 0.0;
   let myAliveCnt = self.alive ? 1 : 0;
@@ -356,7 +345,27 @@ export function buildTeamEntityObservation2v2(
   }
   const aliveDiff = Math.min(1.0, Math.max(-1.0, (myAliveCnt - oppAliveCnt) / 2.0));
 
-  obs[43] = tracker.getCanEnterSz() ? 1.0 : 0.0;
+  const canEnterSz = tracker.getCanEnterSz();
+  const mySz = self.pvpTeam === 1 ? "Enter1" : "Enter0";
+  const hpFracSelf = Math.min(1.0, Math.max(0.0, self.hp_norm));
+  let szDx = 0.0;
+  let szDy = 0.0;
+  let szHops = 0.0;
+  if (canEnterSz && myCell.toLowerCase() !== mySz.toLowerCase()) {
+    const hpGate = Math.min(1.0, Math.max(0.0, (0.65 - hpFracSelf) / 0.40));
+    const szGate = Math.max(hpGate, aliveDiff < 0.0 && hpFracSelf < 0.70 ? 0.85 : 0.0);
+    if (szGate > 0.0) {
+      const szDoor = bestDoorToGoal(myCell, self.pvpTeam, mySz);
+      const [rawSzDx, rawSzDy] = szDoor ? doorRelVec(myCell, myX, myY, szDoor, true) : [0.0, 0.0];
+      const avgDx = 0.5 * (midDx + oppDx);
+      const avgDy = 0.5 * (midDy + oppDy);
+      szDx = Math.min(1.0, Math.max(-1.0, (rawSzDx - avgDx) * szGate));
+      szDy = Math.min(1.0, Math.max(-1.0, (rawSzDy - avgDy) * szGate));
+      szHops = Math.min(1.0, getGraphHops(myCell, mySz) / 5.0);
+    }
+  }
+
+  obs[43] = canEnterSz ? 1.0 : 0.0;
   obs[44] = szDx;
   obs[45] = szDy;
   obs[46] = szHops;

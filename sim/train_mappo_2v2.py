@@ -1105,6 +1105,10 @@ def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor]) ->
             with torch.no_grad():
                 merged[:, src_t.shape[1]:].zero_()
                 merged[:, :src_t.shape[1]] = src_t
+                # Exact door-subspace residual transfer to gated sz_door_delta [44:46]:
+                # 0.0 perturbation when can_enter_sz=False, exact algebraic cancellation of avg(mid,opp) -> pure sz_door when low HP!
+                if k == "self_encoder.0.weight" and target_t.shape[1] >= 46 and src_t.shape[1] >= 21:
+                    merged[:, 44:46] = 1.0 * (src_t[:, 17:19] + src_t[:, 19:21])
             new_sd[k] = merged
             expanded.append(f"{k}:{tuple(src_t.shape)}->{tuple(target_t.shape)}")
         else:
