@@ -530,11 +530,13 @@ class BludrutTeamEnv:
             if target_kills == 1:
                 self.max_match_time = 90.0 if arena_colosseum else 120.0
             elif target_kills == 2:
-                self.max_match_time = 180.0 if arena_colosseum else 240.0
+                self.max_match_time = 180.0 if arena_colosseum else 200.0
+            elif target_kills == 3:
+                self.max_match_time = 200.0 if arena_colosseum else 240.0
             elif arena_colosseum:
                 self.max_match_time = 240.0
             else:
-                self.max_match_time = 360.0
+                self.max_match_time = 300.0
         else:
             self.max_match_time = max_match_time
 
@@ -1414,11 +1416,15 @@ class BludrutTeamEnv:
                 p.last_damaged_by_team = None
                 p.last_damaged_by_id = ""
 
-        # New round starts when all active players are alive again and combat resumes (or everyone has exited SZ)
-        # Note: Exiting SZ individually ALREADY sets ent.can_enter_sz = False in _process_movement!
+        # New round starts when all active players are alive again and either combat resumes OR everyone is healthy & not resting!
+        # Prevents round_active from staying False forever when both teams camp in separate rooms (Wave 2/3 timeout exploit!).
         active_players = [p for p in self.players if p.is_active_in_match]
         if not self.round_active and all(p.is_alive for p in active_players):
-            if any_combat_dmg:
+            all_healthy_ready = all(
+                (not p.is_resting) and (p.hp >= 0.80 * p.max_hp)
+                for p in active_players
+            )
+            if any_combat_dmg or all_healthy_ready:
                 self.round_active = True
                 self.round_stall_timer = 0.0
                 for p in active_players:
@@ -1494,17 +1500,18 @@ class BludrutTeamEnv:
 
         if done:
             eff_ts = 1 if self.is_1v1_episode else self.team_size
+            timed_out = (self.team_kills[0] < self.target_kills) and (self.team_kills[1] < self.target_kills)
             for i, p in enumerate(self.players):
                 if not p.is_active_in_match:
                     continue
                 if winner is None:
                     my_hp_sum = sum(q.hp / q.max_hp for q in active_players if q.team == p.team and q.is_alive)
                     op_hp_sum = sum(q.hp / q.max_hp for q in active_players if q.team != p.team and q.is_alive)
-                    rewards[i] += -20.0 + ((my_hp_sum - op_hp_sum) / eff_ts) * 10.0
+                    rewards[i] += -35.0 + ((my_hp_sum - op_hp_sum) / eff_ts) * 10.0
                 elif p.team == winner:
                     rewards[i] += 50.0
                 else:
-                    rewards[i] -= 50.0
+                    rewards[i] -= 70.0 if timed_out else 50.0
 
         info = {
             "blue_kills": self.team_kills[0],
@@ -1762,7 +1769,7 @@ class BludrutTeamEnv:
             atk.step_dmg_dealt += actual_hp_dmg
             if hp_frac_before < 0.40:
                 exec_urg = _clamp((0.40 - hp_frac_before) / 0.40, 0.0, 1.0)
-                atk.step_execute_dmg_bonus += actual_hp_dmg * 0.35 * exec_urg
+                atk.step_execute_dmg_bonus += actual_hp_dmg * 0.45 * exec_urg
             atk.time_since_combat = 0.0
             atk.in_combat = True
             tgt.last_damaged_by_team = atk.team
@@ -1877,14 +1884,14 @@ class BludrutTeamEnv:
             hops_opp_now = CELL_GRAPH_DIST.get((atk.cell, ne_for_buff.cell), 5) if ne_for_buff is not None else 5
             if skill.aura_name == "Prepared Strike":
                 if hops_opp_now >= 2:
-                    atk.step_wasted_buff_pen -= 2.50
+                    atk.step_wasted_buff_pen -= 3.00
                 # 1.15x multiplier applies directly to the next 2 Auto Attacks (not flat $cpo on other skills)
                 atk.active_auras["Prepared Strike"] = TeamAura(
                     name="Prepared Strike", duration_rem=5.0, crit_charges=2, effects={}, source_id=atk.ent_id
                 )
             elif skill.aura_name == "Thin Air":
                 if hops_opp_now >= 2:
-                    atk.step_wasted_buff_pen -= 2.50
+                    atk.step_wasted_buff_pen -= 3.00
                 if "Thin Air" not in atk.active_auras:
                     # Starts immediately with +5% dodge & +5% haste on cast (verified in stu), +5% per hit taken
                     atk.active_auras["Thin Air"] = TeamAura(
@@ -2192,10 +2199,12 @@ class BludrutTeamEnv:
         if me.cell in ("Enter0", "Enter1") and prev_cell not in ("Enter0", "Enter1") and me.hp > 0.75 * me.max_hp and not me.sz_reset_pending:
             r_reg -= 0.8
 
-        # Official Non-OP Stalling Fine ("didenda") during active round
-        if self.round_active and self.round_stall_timer > 20.0:
-            if me.cell != "Crosslower" or self.round_stall_timer > 30.0:
-                r_reg -= 0.04
+        # Progressive Official Non-OP Stalling Fine ("didenda") during active round -> kills B1/SZ camping!
+        if self.round_active and self.round_stall_timer > 15.0:
+            if me.cell != "Crosslower":
+                r_reg -= 0.20 if self.round_stall_timer > 25.0 else 0.08
+            elif self.round_stall_timer > 30.0:
+                r_reg -= 0.08
 
         # Regroup Status (2v2 only): front ally waiting at B1/Mid for lagging teammate is NOT penalized!
         ally = self._active_alive_ally(me)
@@ -2208,7 +2217,7 @@ class BludrutTeamEnv:
 
         # Sprint conservation: penalize wasting 50 SP in empty back-rooms (hops>=2) when NOT escaping SZ and NOT far-regrouping!
         if me.step_sprint_started and prev_opp_hops >= 2 and (not me.can_enter_sz) and (not is_far_lagging):
-            r_reg -= 2.50
+            r_reg -= 3.00
 
         # Determine legal low-HP / 1v2 Safezone retreat intent up front (shared cleanly between r_idle & r_nav!)
         nearest_e = self._nearest_alive_enemy(me)

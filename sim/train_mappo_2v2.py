@@ -857,7 +857,7 @@ def evaluate_policy_2v2(
     total_my_k = total_op_k = 0
     door_aligns: List[float] = []
     wall_stucks = wall_scrapes = bad_doors = 0
-    sz_resets = wasted_buffs = empty_sprints = 0
+    sz_resets = wasted_buffs = empty_sprints = timeouts_2v2 = 0
     together_combat_ticks = total_combat_ticks = 0
     melee_in_rng_ticks = melee_same_room_ticks = 0
     same_room_stand_ticks = same_room_ticks = 0
@@ -983,6 +983,8 @@ def evaluate_policy_2v2(
                         empty_sprints += 1
 
             total += 1
+            if info["blue_kills"] < target_kills and info["red_kills"] < target_kills:
+                timeouts_2v2 += 1
             my_k = info["blue_kills"] if my_team == 0 else info["red_kills"]
             op_k = info["red_kills"] if my_team == 0 else info["blue_kills"]
             total_my_k += my_k
@@ -1073,6 +1075,8 @@ def evaluate_policy_2v2(
         "sz_resets": float(sz_resets),
         "wasted_buffs": float(wasted_buffs),
         "empty_sprints": float(empty_sprints),
+        "timeouts_2v2": float(timeouts_2v2),
+        "timeout_rate": timeouts_2v2 / max(1, total),
         **{f"wr_{k}": v for k, v in per_arch_wr.items()},
         **cls_wrs,
     }
@@ -1627,6 +1631,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 + 0.15 * ev.get("wr_1v1", 0.5)
                 + 0.10 * min(ev["blue_wr"], ev["red_wr"])
                 - 0.20 * ev.get("stand_pct", 0.0)
+                - 0.25 * ev.get("timeout_rate", 0.0)
                 - 0.0012 * min(150.0, ev["wall_stuck_per_ep"])
                 - 0.0008 * min(150.0, ev.get("wall_scrape_per_ep", 0.0))
                 + 0.025 * min(10.0, ev.get("sz_resets", 0.0))
@@ -1641,7 +1646,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 )
             print(
                 f"  [EVAL U{upd}] 2v2={ev['mean_wr']*100:.1f}% (B={ev['blue_wr']*100:.0f}%/R={ev['red_wr']*100:.0f}%) "
-                f"Min={ev['min_wr']*100:.1f}% 1v1={ev['wr_1v1']*100:.0f}% "
+                f"Min={ev['min_wr']*100:.1f}% 1v1={ev['wr_1v1']*100:.0f}% TO={int(ev.get('timeouts_2v2', 0))} "
                 f"(FR={ev['wr_FocusRushers']*100:.0f}% PS={ev['wr_ProtectSupport']*100:.0f}% "
                 f"KP={ev['wr_KiteAndPoke']*100:.0f}% RC={ev['wr_ReactiveCounter']*100:.0f}% "
                 f"TM={ev.get('wr_TacticalMacro', 0.0)*100:.0f}%) | "
@@ -1655,7 +1660,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
-            door_ok = (not doors_active) or (ev["door_align"] >= 0.40) or (best_score < 0.0)
+            door_ok = (not doors_active) or ((ev["door_align"] >= 0.45) and (ev.get("timeout_rate", 0.0) <= 0.10)) or (best_score < -0.5)
             if door_ok and score >= best_score:
                 best_score = score
                 torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, best_ckpt_path)

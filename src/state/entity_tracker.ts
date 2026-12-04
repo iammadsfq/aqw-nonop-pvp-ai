@@ -1013,6 +1013,27 @@ export class EntityTracker {
       ent.prevCell = ent.cell;
     }
 
+    // New round starts when all tracked players are alive, healthy (>=80% HP), and not resting in SZ (1:1 with sim/bludrut_team_env.py)
+    if (!this.roundActive) {
+      const trackedPlayers = Array.from(this.entities.values()).filter((e) => e.pvpTeam !== -1);
+      const allHealthyReady =
+        trackedPlayers.length > 0 &&
+        trackedPlayers.every((e) => {
+          const c = (e.cell || "").toLowerCase();
+          const inOwnSz = (e.pvpTeam === 0 && c === "enter0") || (e.pvpTeam === 1 && c === "enter1");
+          const resting = inOwnSz && e.hp_norm < 0.999;
+          return e.alive && !resting && e.hp_norm >= 0.80;
+        });
+      if (allHealthyReady) {
+        this.roundActive = true;
+        const selfEnt = this.entities.get(this.myUsername);
+        const selfCell = (selfEnt?.cell || "").toLowerCase();
+        if (selfCell !== "enter0" && selfCell !== "enter1") {
+          this.selfCanEnterSz = false;
+        }
+      }
+    }
+
     // Active round same-cell enemy engagement clears SZ permission (1:1 with sim/bludrut_team_env.py)
     if (this.roundActive && this.selfCanEnterSz) {
       const selfEnt = this.entities.get(this.myUsername);
