@@ -857,7 +857,7 @@ def evaluate_policy_2v2(
     total_my_k = total_op_k = 0
     door_aligns: List[float] = []
     wall_stucks = wall_scrapes = bad_doors = 0
-    sz_resets = wasted_buffs = 0
+    sz_resets = wasted_buffs = empty_sprints = 0
     together_combat_ticks = total_combat_ticks = 0
     melee_in_rng_ticks = melee_same_room_ticks = 0
     same_room_stand_ticks = same_room_ticks = 0
@@ -903,6 +903,11 @@ def evaluate_policy_2v2(
                 )
                 prev_cells = [env.players[my_off + s].cell for s in range(2)]
                 prev_xy = [(env.players[my_off + s].x, env.players[my_off + s].y) for s in range(2)]
+                prev_opp_hops_l = []
+                for s in range(2):
+                    me_p = env.players[my_off + s]
+                    ne_p = env._nearest_alive_enemy(me_p)
+                    prev_opp_hops_l.append(CELL_GRAPH_DIST.get((me_p.cell, ne_p.cell), 5) if ne_p is not None else 5)
                 actions: List[TeamActionSpec] = [TeamActionSpec()] * 4
 
                 for s in range(2):
@@ -974,6 +979,8 @@ def evaluate_policy_2v2(
                         sz_resets += 1
                     if p.step_wasted_buff_pen < 0.0:
                         wasted_buffs += 1
+                    if p.step_sprint_started and prev_opp_hops_l[s] >= 2 and not p.can_enter_sz:
+                        empty_sprints += 1
 
             total += 1
             my_k = info["blue_kills"] if my_team == 0 else info["red_kills"]
@@ -1065,6 +1072,7 @@ def evaluate_policy_2v2(
         "bad_door_per_ep": bad_doors / max(1, total),
         "sz_resets": float(sz_resets),
         "wasted_buffs": float(wasted_buffs),
+        "empty_sprints": float(empty_sprints),
         **{f"wr_{k}": v for k, v in per_arch_wr.items()},
         **cls_wrs,
     }
@@ -1157,6 +1165,13 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             policy.dy_head.weight.mul_(sc)
             policy.dy_head.bias.mul_(sc)
         print(f"[✓] Softened dx_head & dy_head logits by {args.soften_move_heads:.2f}x to revive dx=0 / ±45 bins")
+
+    if 0.0 < args.soften_combat_head < 1.0:
+        with torch.no_grad():
+            sc = float(args.soften_combat_head)
+            policy.combat_head.weight.mul_(sc)
+            policy.combat_head.bias.mul_(sc)
+        print(f"[✓] Softened combat_head logits by {args.soften_combat_head:.2f}x to un-saturate empty-room buff discipline")
 
     # 3x LR for sparse per-class combat_head AND entity-pointer target heads!
     boost_params = (
@@ -1604,12 +1619,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             doors_active = not (args.arena_colosseum and not args.colosseum_doors)
             score = (
                 0.45 * ev["mean_wr"]
-                + 0.30 * ev["min_wr"]
+                + 0.25 * ev["min_wr"]
                 + 0.15 * ev.get("wr_1v1", 0.5)
                 + 0.10 * min(ev["blue_wr"], ev["red_wr"])
-                - 0.12 * ev.get("stand_pct", 0.0)
+                - 0.20 * ev.get("stand_pct", 0.0)
                 - 0.0012 * min(150.0, ev["wall_stuck_per_ep"])
                 - 0.0008 * min(150.0, ev.get("wall_scrape_per_ep", 0.0))
+                + 0.025 * min(10.0, ev.get("sz_resets", 0.0))
+                - 0.004 * min(40.0, ev.get("wasted_buffs", 0.0))
+                - 0.002 * min(60.0, ev.get("empty_sprints", 0.0))
             )
             if doors_active:
                 score += (
@@ -1629,11 +1647,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 f"Tog={ev['together_pct']*100:.0f}% MelRng={ev['melee_in_rng_pct']*100:.0f}% Stand={ev['stand_pct']*100:.0f}% | "
                 f"Door={ev['door_align']:+.2f} Stuck={ev['wall_stuck_per_ep']:.1f} "
                 f"Scrape={ev['wall_scrape_per_ep']:.1f} BadDoor={ev['bad_door_per_ep']:.1f} "
-                f"SzRet={int(ev.get('sz_resets', 0))} WstBuf={int(ev.get('wasted_buffs', 0))}",
+                f"SzRet={int(ev.get('sz_resets', 0))} WstBuf={int(ev.get('wasted_buffs', 0))} EmpSp={int(ev.get('empty_sprints', 0))}",
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
-            door_ok = (not doors_active) or (ev["door_align"] >= 0.22) or (best_score < 0.0)
+            door_ok = (not doors_active) or (ev["door_align"] >= 0.40) or (best_score < 0.0)
             if door_ok and score >= best_score:
                 best_score = score
                 torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, best_ckpt_path)
@@ -1671,6 +1689,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmstart", type=str, default="")
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
+    p.add_argument("--soften-combat-head", type=float, default=1.0)
     p.add_argument("--out-dir", type=str, default="sim/weights/mappo_v4_stage1")
     p.add_argument("--export-ts", type=str, default="src/ai/weights_2v2.ts")
     p.add_argument("--eval-interval", type=int, default=40)
