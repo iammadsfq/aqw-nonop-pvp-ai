@@ -1167,13 +1167,16 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     policy = TeamEntityPointerActorCritic(
         team_size=team_size, hidden_dim=args.hidden_dim, embed_dim=args.embed_dim
     ).to(device)
+    warmstart_sd: Optional[Dict[str, torch.Tensor]] = None
     if args.warmstart and Path(args.warmstart).exists():
         ckpt = torch.load(args.warmstart, map_location=device, weights_only=False)
         sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        warmstart_sd = sd
         load_warmstart_compatible(policy, sd)
         print(f"[✓] Warmstart source: {args.warmstart}")
     elif globals().get("BASE_WEIGHTS_B64"):
         sd, n_raw = _decode_embedded_b64_sd(globals()["BASE_WEIGHTS_B64"], device)
+        warmstart_sd = sd
         load_warmstart_compatible(policy, sd)
         print(f"[✓] Embedded BASE_WEIGHTS_B64 warmstart ({n_raw:,} bytes)")
 
@@ -1199,21 +1202,19 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             policy.combat_head.bias.mul_(sc)
         print(f"[✓] Softened combat_head logits by {args.soften_combat_head:.2f}x to un-saturate empty-room buff discipline")
 
-    # 3x LR for sparse per-class combat_head AND entity-pointer target heads!
-    boost_params = (
-        list(policy.combat_head.parameters())
-        + list(policy.target_query.parameters())
-        + list(policy.target_key_proj.parameters())
-    )
-    boost_ids = {id(p) for p in boost_params}
-    base_params = [p for p in policy.parameters() if id(p) not in boost_ids]
+    # Uniform 1x LR across actor & critic (prevents 3x LR advantage shock on converged targeting/combat heads!)
+    # Split actor vs critic param groups so --critic-warmup freezes actor bit-exact while fresh recurrent critic converges.
+    critic_params = [p for name, p in policy.named_parameters() if name.startswith("critic_")]
+    actor_params = [p for name, p in policy.named_parameters() if not name.startswith("critic_")]
     optimizer = optim.Adam(
         [
-            {"params": base_params, "lr": args.lr, "lr_mult": 1.0},
-            {"params": boost_params, "lr": args.lr * 3.0, "lr_mult": 3.0},
+            {"params": actor_params, "lr": args.lr, "lr_mult": 1.0, "role": "actor"},
+            {"params": critic_params, "lr": args.lr, "lr_mult": 1.0, "role": "critic"},
         ],
         eps=1e-5,
     )
+    if args.critic_warmup > 0:
+        print(f"[✓] Critic warmup enabled: Actor frozen bit-exact for U1..U{args.critic_warmup} while Recurrent Critic converges")
     val_norm = ValueNormalizer()
 
     # PFSP Self-Play League Pool (maxlen=24, tracks win-rate per snapshot!)
@@ -1231,7 +1232,8 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     anchor_policy: Optional[TeamEntityPointerActorCritic] = None
     anchor_wins = 0.0
     anchor_games = 0.0
-    if args.league_anchor_prob > 0.0 and ((args.league_anchor and Path(args.league_anchor).exists()) or globals().get("ANCHOR_WEIGHTS_B64")):
+    has_ext_anchor = bool((args.league_anchor and Path(args.league_anchor).exists()) or globals().get("ANCHOR_WEIGHTS_B64"))
+    if args.league_anchor_prob > 0.0 and (has_ext_anchor or warmstart_sd is not None):
         anchor_policy = TeamEntityPointerActorCritic(
             team_size=team_size, hidden_dim=args.hidden_dim, embed_dim=args.embed_dim
         ).to(device)
@@ -1240,10 +1242,13 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             asd = ackpt["model"] if isinstance(ackpt, dict) and "model" in ackpt else ackpt
             load_warmstart_compatible(anchor_policy, asd, copy_sz_doors=False)
             print(f"[✓] Frozen League Anchor loaded: {args.league_anchor} (prob={args.league_anchor_prob:.2f})")
-        else:
+        elif globals().get("ANCHOR_WEIGHTS_B64"):
             asd, n_araw = _decode_embedded_b64_sd(globals()["ANCHOR_WEIGHTS_B64"], device)
             load_warmstart_compatible(anchor_policy, asd, copy_sz_doors=False)
             print(f"[✓] Frozen League Anchor embedded ({n_araw:,} bytes, prob={args.league_anchor_prob:.2f})")
+        else:
+            load_warmstart_compatible(anchor_policy, warmstart_sd, copy_sz_doors=False)
+            print(f"[✓] Frozen League Anchor cloned in-RAM from warmstart (0 extra bytes, pure zero-pad, prob={args.league_anchor_prob:.2f})")
         anchor_policy.eval()
 
     def _select_pfsp_snapshot() -> int:
@@ -1351,8 +1356,12 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     for upd in range(1, args.num_updates + 1):
         frac = (upd - 1) / max(1, args.num_updates - 1)
         cur_lr = args.lr * (1.0 - 0.65 * frac)
+        in_critic_warmup = upd <= args.critic_warmup
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
+            if in_critic_warmup and pg.get("role") == "actor":
+                pg["lr"] = 0.0
+            else:
+                pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
         cur_ent_coef = args.ent_coef * (1.0 - 0.55 * frac)
         cur_sp_prob = args.selfplay_prob if upd >= args.selfplay_warmup else 0.0
 
@@ -1626,7 +1635,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 ratio = log_ratio.exp()
                 with torch.no_grad():
                     approx_kl = ((((ratio - 1.0) - log_ratio) * act_m).sum() / act_den).item()
-                if args.target_kl > 0.0 and approx_kl > 1.5 * args.target_kl:
+                if (not in_critic_warmup) and args.target_kl > 0.0 and approx_kl > 1.5 * args.target_kl:
                     early_stop = True
                     break
 
@@ -1640,10 +1649,16 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 vf_loss = 0.5 * (torch.max(vf1, vf2) * act_m).sum() / act_den
 
                 ent_loss = (ent * act_m).sum() / act_den
-                loss = pg_loss + args.vf_coef * vf_loss - cur_ent_coef * ent_loss
+                if in_critic_warmup:
+                    loss = args.vf_coef * vf_loss
+                else:
+                    loss = pg_loss + args.vf_coef * vf_loss - cur_ent_coef * ent_loss
 
                 optimizer.zero_grad()
                 loss.backward()
+                if in_critic_warmup:
+                    for p_a in actor_params:
+                        p_a.grad = None
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                 optimizer.step()
 
@@ -1749,6 +1764,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmstart", type=str, default="")
     p.add_argument("--league-anchor", type=str, default="")
     p.add_argument("--league-anchor-prob", type=float, default=0.0)
+    p.add_argument("--critic-warmup", type=int, default=0)
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--soften-combat-head", type=float, default=1.0)

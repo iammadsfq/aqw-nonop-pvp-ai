@@ -41,6 +41,7 @@ OUTPUT_NAME="mappo_v4_stage1"
 WARMSTART_FILE=""
 LEAGUE_ANCHOR_FILE=""
 LEAGUE_ANCHOR_PROB="0.0"
+CRITIC_WARMUP=0
 RESET_DOOR_WEIGHTS=0
 SOFTEN_MOVE_HEADS="1.0"
 SOFTEN_COMBAT_HEAD="1.0"
@@ -73,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
     --league-anchor) LEAGUE_ANCHOR_FILE="$2"; shift 2 ;;
     --league-anchor-prob) LEAGUE_ANCHOR_PROB="$2"; shift 2 ;;
+    --critic-warmup) CRITIC_WARMUP="$2"; shift 2 ;;
     --reset-door-weights) RESET_DOOR_WEIGHTS=1; shift 1 ;;
     --soften-move-heads) SOFTEN_MOVE_HEADS="$2"; shift 2 ;;
     --soften-combat-head) SOFTEN_COMBAT_HEAD="$2"; shift 2 ;;
@@ -137,6 +139,7 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --warmstart "$WARMSTART_FILE" \
     --league-anchor "$LEAGUE_ANCHOR_FILE" \
     --league-anchor-prob "$LEAGUE_ANCHOR_PROB" \
+    --critic-warmup "$CRITIC_WARMUP" \
     --soften-move-heads "$SOFTEN_MOVE_HEADS" \
     --soften-combat-head "$SOFTEN_COMBAT_HEAD" \
     --out-dir "$OUTPUT_DIR" \
@@ -174,7 +177,7 @@ EOF
   "$LR" "$GAMMA" "$GAE_LAMBDA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
   "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" "$SOFTEN_MOVE_HEADS" "$SOFTEN_COMBAT_HEAD" \
-  "$LEAGUE_ANCHOR_FILE" "$LEAGUE_ANCHOR_PROB" << 'PYEOF'
+  "$LEAGUE_ANCHOR_FILE" "$LEAGUE_ANCHOR_PROB" "$CRITIC_WARMUP" << 'PYEOF'
 import base64
 import io
 import lzma
@@ -187,7 +190,7 @@ import torch
     out_file, stage, updates, envs, rollout, chunk_len, kills,
     lr, gamma, gae_lambda, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
     embed_dim, hidden_dim, prob_1v1, weapon_rng, soften_move_heads, soften_combat_head,
-    anchor_path, anchor_prob
+    anchor_path, anchor_prob, critic_warmup
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -342,6 +345,7 @@ if __name__ == "__main__":
         "--selfplay-prob", "{sp_prob}",
         "--selfplay-warmup", "{sp_warmup}",
         "--league-anchor-prob", "{anchor_prob}",
+        "--critic-warmup", "{critic_warmup}",
         "--eval-interval", "{eval_int}",
         "--eval-eps", "{eval_eps}",
         "--seed", "{seed}",
