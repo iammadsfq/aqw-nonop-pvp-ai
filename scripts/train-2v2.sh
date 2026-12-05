@@ -39,6 +39,8 @@ EVAL_EPS=4
 SEED=42
 OUTPUT_NAME="mappo_v4_stage1"
 WARMSTART_FILE=""
+LEAGUE_ANCHOR_FILE=""
+LEAGUE_ANCHOR_PROB="0.0"
 RESET_DOOR_WEIGHTS=0
 SOFTEN_MOVE_HEADS="1.0"
 SOFTEN_COMBAT_HEAD="1.0"
@@ -69,6 +71,8 @@ while [[ $# -gt 0 ]]; do
     --seed) SEED="$2"; shift 2 ;;
     --out-name) OUTPUT_NAME="$2"; shift 2 ;;
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
+    --league-anchor) LEAGUE_ANCHOR_FILE="$2"; shift 2 ;;
+    --league-anchor-prob) LEAGUE_ANCHOR_PROB="$2"; shift 2 ;;
     --reset-door-weights) RESET_DOOR_WEIGHTS=1; shift 1 ;;
     --soften-move-heads) SOFTEN_MOVE_HEADS="$2"; shift 2 ;;
     --soften-combat-head) SOFTEN_COMBAT_HEAD="$2"; shift 2 ;;
@@ -104,6 +108,7 @@ echo "   - Updates/Envs : $UPDATES updates x $ENVS envs (B=$((ENVS * 2)) agents)
 echo "   - Target Kills : First to $KILLS kills"
 echo "   - LR / Ent / SP: $LR / $ENT_COEF / $SELFPLAY_PROB (warmup U$SELFPLAY_WARMUP)"
 echo "   - Warmstart    : ${WARMSTART_FILE:-None (Fresh)}"
+echo "   - LeagueAnchor : ${LEAGUE_ANCHOR_FILE:-None} (prob=$LEAGUE_ANCHOR_PROB)"
 echo "   - Output Dir   : $OUTPUT_DIR"
 echo "   - Exec Mode    : $([ "$RUN_LOCAL" -eq 1 ] && echo "LOCAL" || echo "KAGGLE OFFLOAD")"
 echo "======================================================"
@@ -130,6 +135,8 @@ if [ "$RUN_LOCAL" -eq 1 ]; then
     --eval-eps "$EVAL_EPS" \
     --seed "$SEED" \
     --warmstart "$WARMSTART_FILE" \
+    --league-anchor "$LEAGUE_ANCHOR_FILE" \
+    --league-anchor-prob "$LEAGUE_ANCHOR_PROB" \
     --soften-move-heads "$SOFTEN_MOVE_HEADS" \
     --soften-combat-head "$SOFTEN_COMBAT_HEAD" \
     --out-dir "$OUTPUT_DIR" \
@@ -166,9 +173,11 @@ EOF
   "$STAGE" "$UPDATES" "$ENVS" "$ROLLOUT_STEPS" "$CHUNK_LEN" "$KILLS" \
   "$LR" "$GAMMA" "$GAE_LAMBDA" "$ENT_COEF" "$SELFPLAY_PROB" "$SELFPLAY_WARMUP" \
   "$EVAL_INTERVAL" "$EVAL_EPS" "$SEED" "$WARMSTART_FILE" "$RESET_DOOR_WEIGHTS" \
-  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" "$SOFTEN_MOVE_HEADS" "$SOFTEN_COMBAT_HEAD" << 'PYEOF'
+  "$EMBED_DIM" "$HIDDEN_DIM" "$PROB_1V1" "$WEAPON_RNG" "$SOFTEN_MOVE_HEADS" "$SOFTEN_COMBAT_HEAD" \
+  "$LEAGUE_ANCHOR_FILE" "$LEAGUE_ANCHOR_PROB" << 'PYEOF'
 import base64
 import io
+import lzma
 import pathlib
 import sys
 import zlib
@@ -177,7 +186,8 @@ import torch
 (
     out_file, stage, updates, envs, rollout, chunk_len, kills,
     lr, gamma, gae_lambda, ent_coef, sp_prob, sp_warmup, eval_int, eval_eps, seed, ws_path, reset_doors,
-    embed_dim, hidden_dim, prob_1v1, weapon_rng, soften_move_heads, soften_combat_head
+    embed_dim, hidden_dim, prob_1v1, weapon_rng, soften_move_heads, soften_combat_head,
+    anchor_path, anchor_prob
 ) = sys.argv[1:]
 
 def strip_future(text: str) -> str:
@@ -200,36 +210,57 @@ trn_src = slice_from_marker("sim/train_mappo_2v2.py", "1. DISCRETE MOVEMENT TABL
 # Strip the __main__ block from trn_src and replace with Kaggle entrypoint
 trn_src = trn_src.split('if __name__ == "__main__":')[0]
 
+def _pack_ckpt(path_str: str, skip_critic: bool, bits: int = 8, use_lzma: bool = False) -> str:
+    ckpt = torch.load(path_str, map_location="cpu", weights_only=False)
+    sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    qmax = (1 << (bits - 1)) - 1
+    sd_compact = {}
+    for k, v in sd.items():
+        if k.startswith("critic."):
+            continue
+        if skip_critic and k.startswith("critic_"):
+            continue
+        if torch.is_floating_point(v) and v.ndim >= 2:
+            vf = v.float()
+            max_abs = vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = max_abs / float(qmax)
+            q = torch.round(vf / scale).clamp(-qmax, qmax).to(torch.int8)
+            if bits <= 4:
+                qf = (q.flatten() + 8).to(torch.uint8)
+                if qf.numel() % 2 == 1:
+                    qf = torch.cat([qf, torch.zeros(1, dtype=torch.uint8)])
+                packed = (qf[0::2] << 4) | qf[1::2]
+                sd_compact[k] = {"_q4": True, "w": packed, "shape": tuple(v.shape), "s": scale.half()}
+            else:
+                sd_compact[k] = {"_q8": True, "w": q, "s": scale.half()}
+        elif torch.is_floating_point(v):
+            sd_compact[k] = v.half()
+        else:
+            sd_compact[k] = v
+    buf = io.BytesIO()
+    torch.save({"model": sd_compact}, buf)
+    raw = buf.getvalue()
+    comp = lzma.compress(raw, preset=6) if use_lzma else zlib.compress(raw, 9)
+    return base64.b64encode(comp).decode("ascii")
+
+has_anchor = bool(anchor_path and pathlib.Path(anchor_path).is_file() and float(anchor_prob) > 0.0)
 ws_b64 = ""
 if ws_path and pathlib.Path(ws_path).is_file():
-    ckpt = torch.load(ws_path, map_location="cpu", weights_only=False)
-    sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-    def _pack_sd(skip_critic: bool) -> str:
-        sd_compact = {}
-        for k, v in sd.items():
-            if k.startswith("critic."):
-                continue  # legacy v4 flat MLP critic never loaded into v5 recurrent critic
-            if skip_critic and k.startswith("critic_"):
-                continue
-            if torch.is_floating_point(v) and v.ndim >= 2:
-                vf = v.float()
-                max_abs = vf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
-                scale = max_abs / 127.0
-                q = torch.round(vf / scale).clamp(-127, 127).to(torch.int8)
-                sd_compact[k] = {"_q8": True, "w": q, "s": scale.half()}
-            elif torch.is_floating_point(v):
-                sd_compact[k] = v.half()
-            else:
-                sd_compact[k] = v
-        buf = io.BytesIO()
-        torch.save({"model": sd_compact}, buf)
-        return base64.b64encode(zlib.compress(buf.getvalue(), 9)).decode("ascii")
-    ws_b64 = _pack_sd(skip_critic=False)
-    if len(ws_b64) > 780_000:
-        ws_b64 = _pack_sd(skip_critic=True)
-        print(f"[✓] Embedded actor-only per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+    if has_anchor:
+        ws_b64 = _pack_ckpt(ws_path, skip_critic=True, bits=6, use_lzma=True)
+        print(f"[✓] Embedded actor-only per-row int6+lzma warmstart ({len(ws_b64):,} chars base64)")
     else:
-        print(f"[✓] Embedded per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+        ws_b64 = _pack_ckpt(ws_path, skip_critic=False, bits=8, use_lzma=False)
+        if len(ws_b64) > 780_000:
+            ws_b64 = _pack_ckpt(ws_path, skip_critic=True, bits=8, use_lzma=False)
+            print(f"[✓] Embedded actor-only per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+        else:
+            print(f"[✓] Embedded per-row int8+zlib warmstart ({len(ws_b64):,} chars base64)")
+
+anchor_b64 = ""
+if has_anchor:
+    anchor_b64 = _pack_ckpt(anchor_path, skip_critic=True, bits=4, use_lzma=True)
+    print(f"[✓] Embedded frozen League Anchor per-row int4+lzma ({len(anchor_b64):,} chars base64)")
 
 stage_int = int(stage)
 arena_col = "True" if stage_int in (1, 2) else "False"
@@ -261,6 +292,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 
 BASE_WEIGHTS_B64 = """{ws_b64}"""
+ANCHOR_WEIGHTS_B64 = """{anchor_b64}"""
 _SPEC_JSON_B64 = """{spec_json_b64}"""
 
 # ==============================================================================
@@ -309,6 +341,7 @@ if __name__ == "__main__":
         "--ent-coef", "{ent_coef}",
         "--selfplay-prob", "{sp_prob}",
         "--selfplay-warmup", "{sp_warmup}",
+        "--league-anchor-prob", "{anchor_prob}",
         "--eval-interval", "{eval_int}",
         "--eval-eps", "{eval_eps}",
         "--seed", "{seed}",

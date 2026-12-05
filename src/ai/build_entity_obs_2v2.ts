@@ -353,7 +353,7 @@ export function buildTeamEntityObservation2v2(
   let szHops = 0.0;
   if (canEnterSz && myCell.toLowerCase() !== mySz.toLowerCase()) {
     const hpGate = Math.min(1.0, Math.max(0.0, (0.65 - hpFracSelf) / 0.40));
-    const szGate = Math.max(hpGate, aliveDiff < 0.0 && hpFracSelf < 0.70 ? 0.85 : 0.0);
+    const szGate = Math.max(hpGate, aliveDiff < 0.0 ? 0.85 : 0.0);
     if (szGate > 0.0) {
       const szDoor = bestDoorToGoal(myCell, self.pvpTeam, mySz);
       const [rawSzDx, rawSzDy] = szDoor ? doorRelVec(myCell, myX, myY, szDoor, true) : [0.0, 0.0];

@@ -1004,7 +1004,7 @@ class BludrutTeamEnv:
         if me.can_enter_sz and me.cell != my_sz:
             sz_gate = max(
                 _clamp((0.65 - hp_frac_self) / 0.40, 0.0, 1.0),
-                0.85 if (alive_diff < 0.0 and hp_frac_self < 0.70) else 0.0,
+                0.85 if alive_diff < 0.0 else 0.0,
             )
             if sz_gate > 0.0:
                 sz_door = self._best_door_to_goal(me, my_sz)
@@ -2199,14 +2199,7 @@ class BludrutTeamEnv:
         if me.cell in ("Enter0", "Enter1") and prev_cell not in ("Enter0", "Enter1") and me.hp > 0.75 * me.max_hp and not me.sz_reset_pending:
             r_reg -= 0.8
 
-        # Progressive Official Non-OP Stalling Fine ("didenda") during active round -> kills B1/SZ camping!
-        if self.round_active and self.round_stall_timer > 15.0:
-            if me.cell != "Crosslower":
-                r_reg -= 0.20 if self.round_stall_timer > 25.0 else 0.08
-            elif self.round_stall_timer > 30.0:
-                r_reg -= 0.08
-
-        # Regroup Status (2v2 only): front ally waiting at B1/Mid for lagging teammate is NOT penalized!
+        # Regroup Status (2v2 only): front ally waiting at B1/Mid for lagging teammate is ALWAYS exempt from stalling & idle fines!
         ally = self._active_alive_ally(me)
         unregrouped = ally is not None and ally.cell != me.cell
         my_hops_mid = CELL_GRAPH_DIST.get((me.cell, "Crosslower"), 5)
@@ -2215,9 +2208,13 @@ class BludrutTeamEnv:
         is_lagging_ally = unregrouped and (my_hops_mid > ally_hops_mid)
         is_far_lagging = unregrouped and (my_hops_mid - ally_hops_mid >= 2)
 
-        # Sprint conservation: penalize wasting 50 SP in empty back-rooms (hops>=2) when NOT escaping SZ and NOT far-regrouping!
-        if me.step_sprint_started and prev_opp_hops >= 2 and (not me.can_enter_sz) and (not is_far_lagging):
-            r_reg -= 3.00
+        # Progressive Official Non-OP Stalling Fine ("didenda") during active round -> kills B1/SZ camping!
+        # Exempts is_front_waiting unconditionally so front ally can wait for respawning/lagging teammate (lagging ally gets fined if slow!).
+        if self.round_active and self.round_stall_timer > 20.0 and not is_front_waiting:
+            if me.cell != "Crosslower":
+                r_reg -= 0.20 if self.round_stall_timer > 30.0 else 0.08
+            elif self.round_stall_timer > 35.0:
+                r_reg -= 0.08
 
         # Determine legal low-HP / 1v2 Safezone retreat intent up front (shared cleanly between r_idle & r_nav!)
         nearest_e = self._nearest_alive_enemy(me)
@@ -2230,7 +2227,7 @@ class BludrutTeamEnv:
         want_sz_reset = (
             me.can_enter_sz
             and me.cell != my_sz
-            and (me.hp < 0.55 * me.max_hp or (not self.is_1v1_episode and ally is None and me.hp < 0.70 * me.max_hp))
+            and (me.hp < 0.55 * me.max_hp or (not self.is_1v1_episode and ally is None))
             and (not enemy_one_hit_here)
         )
 

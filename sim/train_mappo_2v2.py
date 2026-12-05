@@ -1085,8 +1085,8 @@ def evaluate_policy_2v2(
 # ==============================================================================
 # 6. CTDE MAPPO v4 TRAINING LOOP (50/50 BLUE+RED + PFSP SELF-PLAY LEAGUE)
 # ==============================================================================
-def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor]) -> None:
-    """Loads actor weights verbatim, expanding self_encoder/entity_encoder input columns via tiny-std padding."""
+def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor], copy_sz_doors: bool = True) -> None:
+    """Loads actor weights verbatim, expanding self_encoder/entity_encoder input columns via zero padding."""
     cur = policy.state_dict()
     new_sd: Dict[str, torch.Tensor] = {}
     expanded: List[str] = []
@@ -1111,7 +1111,7 @@ def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor]) ->
                 merged[:, :src_t.shape[1]] = src_t
                 # Exact door-subspace residual transfer to gated sz_door_delta [44:46]:
                 # 0.0 perturbation when can_enter_sz=False, exact algebraic cancellation of avg(mid,opp) -> pure sz_door when low HP!
-                if k == "self_encoder.0.weight" and target_t.shape[1] >= 46 and src_t.shape[1] >= 21:
+                if copy_sz_doors and k == "self_encoder.0.weight" and target_t.shape[1] >= 46 and src_t.shape[1] >= 21:
                     merged[:, 44:46] = 1.0 * (src_t[:, 17:19] + src_t[:, 19:21])
             new_sd[k] = merged
             expanded.append(f"{k}:{tuple(src_t.shape)}->{tuple(target_t.shape)}")
@@ -1120,6 +1120,39 @@ def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor]) ->
             fresh.append(k)
     policy.load_state_dict(new_sd, strict=True)
     print(f"[✓] Warmstart loaded: expanded={expanded} | fresh_critic/new={len(fresh)}")
+
+
+def _decode_embedded_b64_sd(b64_str: str, device: torch.device) -> Tuple[Dict[str, torch.Tensor], int]:
+    import lzma
+    import zlib
+    raw_bytes = base64.b64decode(b64_str)
+    for decomp in (lzma.decompress, zlib.decompress):
+        try:
+            raw_bytes = decomp(raw_bytes)
+            break
+        except Exception:
+            pass
+    ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device, weights_only=False)
+    sd_raw = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    sd: Dict[str, torch.Tensor] = {}
+    for k, v in sd_raw.items():
+        if isinstance(v, dict) and v.get("_q8"):
+            sd[k] = v["w"].float() * v["s"].float()
+        elif isinstance(v, dict) and v.get("_q4"):
+            packed = v["w"].to(torch.uint8)
+            hi = ((packed >> 4) & 0x0F).to(torch.int16) - 8
+            lo = (packed & 0x0F).to(torch.int16) - 8
+            unpacked = torch.stack([hi, lo], dim=-1).reshape(-1)
+            shape = tuple(v["shape"])
+            n_el = 1
+            for d in shape:
+                n_el *= d
+            sd[k] = unpacked[:n_el].reshape(shape).float() * v["s"].float()
+        elif torch.is_floating_point(v):
+            sd[k] = v.float()
+        else:
+            sd[k] = v
+    return sd, len(raw_bytes)
 
 
 def train_mappo_2v2(args: argparse.Namespace) -> None:
@@ -1140,24 +1173,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         load_warmstart_compatible(policy, sd)
         print(f"[✓] Warmstart source: {args.warmstart}")
     elif globals().get("BASE_WEIGHTS_B64"):
-        import zlib
-        raw_bytes = base64.b64decode(globals()["BASE_WEIGHTS_B64"])
-        try:
-            raw_bytes = zlib.decompress(raw_bytes)
-        except zlib.error:
-            pass
-        ckpt = torch.load(io.BytesIO(raw_bytes), map_location=device, weights_only=False)
-        sd_raw = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
-        sd = {}
-        for k, v in sd_raw.items():
-            if isinstance(v, dict) and v.get("_q8"):
-                sd[k] = v["w"].float() * v["s"].float()
-            elif torch.is_floating_point(v):
-                sd[k] = v.float()
-            else:
-                sd[k] = v
+        sd, n_raw = _decode_embedded_b64_sd(globals()["BASE_WEIGHTS_B64"], device)
         load_warmstart_compatible(policy, sd)
-        print(f"[✓] Embedded BASE_WEIGHTS_B64 warmstart ({len(raw_bytes):,} bytes)")
+        print(f"[✓] Embedded BASE_WEIGHTS_B64 warmstart ({n_raw:,} bytes)")
 
     if args.reset_door_weights:
         with torch.no_grad():
@@ -1208,6 +1226,25 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     ).to(device)
     opp_policy.load_state_dict(policy.state_dict())
     opp_policy.eval()
+
+    # Optional Frozen League Anchor opponent (e.g., v4.1 U450 pure zero-pad) to prevent 2v2 H2H drift!
+    anchor_policy: Optional[TeamEntityPointerActorCritic] = None
+    anchor_wins = 0.0
+    anchor_games = 0.0
+    if args.league_anchor_prob > 0.0 and ((args.league_anchor and Path(args.league_anchor).exists()) or globals().get("ANCHOR_WEIGHTS_B64")):
+        anchor_policy = TeamEntityPointerActorCritic(
+            team_size=team_size, hidden_dim=args.hidden_dim, embed_dim=args.embed_dim
+        ).to(device)
+        if args.league_anchor and Path(args.league_anchor).exists():
+            ackpt = torch.load(args.league_anchor, map_location=device, weights_only=False)
+            asd = ackpt["model"] if isinstance(ackpt, dict) and "model" in ackpt else ackpt
+            load_warmstart_compatible(anchor_policy, asd, copy_sz_doors=False)
+            print(f"[✓] Frozen League Anchor loaded: {args.league_anchor} (prob={args.league_anchor_prob:.2f})")
+        else:
+            asd, n_araw = _decode_embedded_b64_sd(globals()["ANCHOR_WEIGHTS_B64"], device)
+            load_warmstart_compatible(anchor_policy, asd, copy_sz_doors=False)
+            print(f"[✓] Frozen League Anchor embedded ({n_araw:,} bytes, prob={args.league_anchor_prob:.2f})")
+        anchor_policy.eval()
 
     def _select_pfsp_snapshot() -> int:
         if not league_pool:
@@ -1260,7 +1297,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         )
         o, co = env.reset()
         envs.append(env)
-        env_modes.append(archetypes[ei % len(archetypes)])
+        if anchor_policy is not None and random.random() < args.league_anchor_prob:
+            env_modes.append("LeagueAnchor")
+        else:
+            env_modes.append(archetypes[ei % len(archetypes)])
         env_agent_team.append(ei % 2)  # exact 50/50 split from update 1!
         obs_envs.append(o)
         cobs_envs.append(co)
@@ -1387,12 +1427,15 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 buf_logp[:, t] = logp[:, 0].cpu().numpy()
                 buf_val[:, t] = val[:, 0].cpu().numpy()
 
-                # Batched PFSP Self-Play opponent forward
+                # Batched PFSP Self-Play & Frozen League Anchor opponent forward
                 sp_envs = [ei for ei, m in enumerate(env_modes) if m == "SelfPlay"]
+                anc_envs = [ei for ei, m in enumerate(env_modes) if m == "LeagueAnchor"] if anchor_policy is not None else []
                 sp_acts: Dict[int, List[TeamActionSpec]] = {}
-                if sp_envs:
+                for grp_envs, grp_pol in ((sp_envs, opp_policy), (anc_envs, anchor_policy)):
+                    if not grp_envs or grp_pol is None:
+                        continue
                     o_obs_l, o_cm_l, o_tm_l, o_mm_l, o_idx = [], [], [], [], []
-                    for ei in sp_envs:
+                    for ei in grp_envs:
                         env = envs[ei]
                         op_off = team_size if env_agent_team[ei] == 0 else 0
                         for s in range(team_size):
@@ -1404,7 +1447,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                             o_mm_l.append(mm)
                             o_idx.append(ei * team_size + s)
                     h_sub = h_opp[:, o_idx, :]
-                    oc, ot, om, odx, ody, h_sub_out = opp_policy.act_stochastic(
+                    oc, ot, om, odx, ody, h_sub_out = grp_pol.act_stochastic(
                         torch.tensor(np.stack(o_obs_l), dtype=torch.float32, device=device).unsqueeze(1),
                         h_sub,
                         torch.tensor(np.stack(o_cm_l), dtype=torch.bool, device=device),
@@ -1413,7 +1456,7 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         temperature=0.65,
                     )
                     h_opp[:, o_idx, :] = h_sub_out
-                    for k_i, ei in enumerate(sp_envs):
+                    for k_i, ei in enumerate(grp_envs):
                         acts_o = []
                         for s in range(team_size):
                             j = k_i * team_size + s
@@ -1457,6 +1500,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         if env_modes[ei] == "SelfPlay" and 0 <= cur_opp_snap_idx < len(league_wins):
                             league_wins[cur_opp_snap_idx] += won_f
                             league_games[cur_opp_snap_idx] += 1.0
+                        elif env_modes[ei] == "LeagueAnchor":
+                            anchor_wins += won_f
+                            anchor_games += 1.0
                         o_reset, co_reset = env.reset()
                         obs_envs[ei] = o_reset
                         cobs_envs[ei] = co_reset
@@ -1464,7 +1510,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         for s in range(team_size):
                             next_dones[ei * team_size + s] = 1.0
                             h_opp[:, ei * team_size + s, :] = 0.0
-                        if random.random() < cur_sp_prob and len(league_pool) > 0:
+                        r_mode = random.random()
+                        anc_p = args.league_anchor_prob if anchor_policy is not None else 0.0
+                        if r_mode < anc_p:
+                            env_modes[ei] = "LeagueAnchor"
+                        elif r_mode < anc_p + cur_sp_prob and len(league_pool) > 0:
                             env_modes[ei] = "SelfPlay"
                         else:
                             env_modes[ei] = random.choice(archetypes)
@@ -1608,8 +1658,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             elapsed = max(1e-3, time.time() - t_start)
             sps = (upd * B * T) / elapsed
             roll_wr = (sum(recent_wins) / len(recent_wins) * 100.0) if recent_wins else 0.0
+            anc_str = f" AncWR={anchor_wins/anchor_games*100:4.0f}%({int(anchor_games)})" if anchor_games > 0 else ""
             print(
-                f"U{upd:04d}/{args.num_updates} | SPS={sps:6.0f} | RollWR={roll_wr:5.1f}% | "
+                f"U{upd:04d}/{args.num_updates} | SPS={sps:6.0f} | RollWR={roll_wr:5.1f}%{anc_str} | "
                 f"PG={pg_loss_val:+.4f} VF={vf_loss_val:.3f} Ent={ent_val:.2f} KL={approx_kl_val:.4f}",
                 flush=True,
             )
@@ -1696,6 +1747,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--blue-comp", type=str, default="")
     p.add_argument("--red-comp", type=str, default="")
     p.add_argument("--warmstart", type=str, default="")
+    p.add_argument("--league-anchor", type=str, default="")
+    p.add_argument("--league-anchor-prob", type=float, default=0.0)
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--soften-combat-head", type=float, default=1.0)
