@@ -229,6 +229,7 @@ class TeamEntity:
     step_cc_applied: int = 0
     step_wasted_buff_pen: float = 0.0
     step_sz_reset_bonus: float = 0.0
+    step_tactical_break_bonus: float = 0.0
     step_sprint_started: bool = False
 
     # Safezone & Navigation States
@@ -249,9 +250,12 @@ class TeamEntity:
     tactical_hop_origin: str = ""
     tactical_hop_timer: float = 0.0
     tactical_hop_reentered_this_step: bool = False
+    tactical_break_cd: float = 0.0
     recent_hop_timestamps: List[float] = field(default_factory=list)
     target_reacq_lock: Dict[str, float] = field(default_factory=dict)
     incoming_hits: List[Tuple[float, str, float]] = field(default_factory=list)
+    sparring_sticky_target_id: str = ""
+    sparring_sticky_rem: float = 0.0
 
     # Committed Point-and-Click Movement (AQW Flash Physics)
     dest_x: float = 0.0
@@ -397,9 +401,12 @@ class TeamEntity:
         self.tactical_hop_origin = ""
         self.tactical_hop_timer = 0.0
         self.tactical_hop_reentered_this_step = False
+        self.tactical_break_cd = 0.0
         self.recent_hop_timestamps.clear()
         self.target_reacq_lock.clear()
         self.incoming_hits.clear()
+        self.sparring_sticky_target_id = ""
+        self.sparring_sticky_rem = 0.0
         self.dest_x = x
         self.dest_y = y
         self.move_speed = 0.0
@@ -418,6 +425,7 @@ class TeamEntity:
         self.step_cc_applied = 0
         self.step_wasted_buff_pen = 0.0
         self.step_sz_reset_bonus = 0.0
+        self.step_tactical_break_bonus = 0.0
         self.step_sprint_started = False
         self.tactical_hop_reentered_this_step = False
 
@@ -716,11 +724,12 @@ class BludrutTeamEnv:
                         p.reset(c, self.rng.uniform(160.0, 800.0), self.rng.uniform(325.0, 430.0))
                         p.touched_mid = True
         else:
-            # Stage 3 v6: Human-Faithful Higher-Order Tactical Non-OP Curriculum
-            # 18% Mid vs B1 | 10% Regroup | 18% Safezone Opening | 18% SZ Reset
-            # 12% Chase Fleeing Weak B vs Healthy Bodyblocker A | 12% Pile-Up Hop-Rehop | 12% Mid Brawl
+            # Stage 3 v6.1: 100% Real-Physics Full-Map Curriculum (zero fake-physics Colosseum conflict!)
+            # 15% Mid vs B1 | 9% Regroup | 14% Safezone Opening | 14% SZ Reset
+            # 12% Chase Fleeing Weak B vs Healthy Bodyblocker A | 12% Pile-Up Hop-Rehop (50% escape / 50% rehop)
+            # 24% Real-Physics 2v2 Mid Brawl (60% asymmetric HP + Thin Air for sharp execute & FocusSync!)
             r_spawn = self.rng.random()
-            if r_spawn < 0.18 or (self.is_1v1_episode and r_spawn < 0.30):
+            if r_spawn < 0.15 or (self.is_1v1_episode and r_spawn < 0.26):
                 # 1 team holds Mid (Crosslower), other team stages together in their B1 (Morale0A / Morale1A)
                 mid_team = self.rng.choice((0, 1))
                 for p in self.players:
@@ -734,7 +743,7 @@ class BludrutTeamEnv:
                         py = self.rng.uniform(325.0, 435.0)
                         p.reset(b1_cell, px, py)
                     p.touched_mid = True
-            elif r_spawn < 0.28 and not self.is_1v1_episode:
+            elif r_spawn < 0.24 and not self.is_1v1_episode:
                 # Lagging-Ally Regroup Start (2v2): 1 ally ready at B1, 1 ally 1-2 rooms behind, enemies in Mid
                 lag_team = self.rng.choice((0, 1))
                 lag_slot = self.rng.choice((0, 1))
@@ -749,13 +758,13 @@ class BludrutTeamEnv:
                             c = f"Morale{side}A"
                         p.reset(c, self.rng.uniform(220.0, 740.0), self.rng.uniform(325.0, 435.0))
                     p.touched_mid = True
-            elif r_spawn < 0.46:
+            elif r_spawn < 0.38:
                 # Official Safezone Opening (Enter0 vs Enter1) — trains Buff & Sprint discipline!
                 for p in self.players:
                     sz = "Enter0" if p.team == 0 else "Enter1"
                     jitter = (p.slot_in_team - 0.5) * 35.0
                     p.reset(sz, SAFEZONE_SPAWN[sz]["x"] + jitter, SAFEZONE_SPAWN[sz]["y"])
-            elif r_spawn < 0.64:
+            elif r_spawn < 0.52:
                 # Reverse Curriculum Safezone Reset (Backward Chaining: B3 -> B2 -> B1 -> Crosslower) + Sprint Chase!
                 self.round_active = False
                 crisis_team = self.rng.choice((0, 1))
@@ -815,8 +824,9 @@ class BludrutTeamEnv:
                                     name="Thin Air", duration_rem=24.0, stacks=self.rng.randint(2, 5), max_stacks=6,
                                     effects={"tdo": 0.05, "tha": 0.05}, source_id=p.ent_id,
                                 )
-            elif r_spawn < 0.76 and not self.is_1v1_episode:
-                # v6 Scenario A: Chase Fleeing Critical Enemy B vs Healthy Bodyblocker A in Melee!
+            elif r_spawn < 0.64 and not self.is_1v1_episode:
+                # v6.1 Scenario A: Chase Fleeing Critical Enemy B vs Healthy Bodyblocker A in Melee!
+                # Enemy B flees via live-2v2 low-HP disengage (<28% HP -> own B1 door even while round_active=True!)
                 hunter_team = self.rng.choice((0, 1))
                 flee_slot = self.rng.choice((0, 1))
                 for p in self.players:
@@ -830,18 +840,16 @@ class BludrutTeamEnv:
                         p.touched_mid = True
                     else:
                         if p.slot_in_team == flee_slot:
-                            # Critical-HP Enemy B fleeing toward their exit door (320-480px away!)
-                            px = self.rng.uniform(160.0, 260.0) if p.team == 0 else self.rng.uniform(700.0, 810.0)
-                            py = self.rng.uniform(310.0, 380.0)
+                            # Critical-HP Enemy B fleeing toward own Morale0A/Morale1A door (250-400px away!)
+                            px = self.rng.uniform(170.0, 290.0) if p.team == 0 else self.rng.uniform(670.0, 790.0)
+                            py = self.rng.uniform(315.0, 385.0)
                             p.reset("Crosslower", px, py)
-                            p.hp = p.max_hp * self.rng.uniform(0.16, 0.30)
-                            p.sp = self.rng.uniform(50.0, 90.0)
-                            p.can_enter_sz = True
-                            p.sz_reset_pending = True
+                            p.hp = p.max_hp * self.rng.uniform(0.15, 0.26)
+                            p.sp = self.rng.uniform(65.0, 100.0)
                             p.vx = -320.0 if p.team == 0 else 320.0
                         else:
                             # Healthy Bodyblocker Enemy A right in melee range!
-                            px = self.rng.uniform(400.0, 560.0)
+                            px = self.rng.uniform(410.0, 550.0)
                             py = self.rng.uniform(350.0, 420.0)
                             p.reset("Crosslower", px, py)
                             p.hp = p.max_hp * self.rng.uniform(0.80, 1.0)
@@ -852,44 +860,75 @@ class BludrutTeamEnv:
                                 )
                         p.in_combat = True; p.time_since_combat = 0.0
                         p.touched_mid = True
-            elif r_spawn < 0.88 and not self.is_1v1_episode:
-                # v6 Scenario B: Pile-Up Focus Survival (Hop & Rehop near Crossupper / Morale0A / Morale1A door!)
+            elif r_spawn < 0.76 and not self.is_1v1_episode:
+                # v6.1 Scenario B: Pile-Up Focus Survival with Backward Chaining!
+                # 50% Phase 2 (just stepped out -> learn high-value re-hop while enemies focus healthy ally!)
+                # 50% Phase 1 (close to door under 2-enemy pile-up -> discover hop-out escape!)
                 victim_team = self.rng.choice((0, 1))
                 victim_slot = self.rng.choice((0, 1))
+                rehop_phase = self.rng.random() < 0.50
                 door_region = self.rng.choice(("left", "top", "right"))
-                if door_region == "left":
-                    vx, vy = self.rng.uniform(165.0, 300.0), self.rng.uniform(325.0, 395.0)
-                elif door_region == "top":
-                    vx, vy = self.rng.uniform(410.0, 565.0), self.rng.uniform(325.0, 395.0)
-                else:
-                    vx, vy = self.rng.uniform(660.0, 795.0), self.rng.uniform(325.0, 395.0)
-                opp_ids = [q.ent_id for q in self.players if q.team != victim_team]
-                for p in self.players:
-                    if p.team == victim_team:
-                        if p.slot_in_team == victim_slot:
-                            p.reset("Crosslower", vx, vy)
-                            p.hp = p.max_hp * self.rng.uniform(0.38, 0.62)
-                            p.sp = self.rng.uniform(60.0, 100.0)
-                            p.in_combat = True; p.time_since_combat = 0.0
-                            for oid in opp_ids:
-                                p.incoming_hits.append((0.0, oid, p.max_hp * 0.13))
-                        else:
-                            ax = _clamp(vx + self.rng.uniform(-160.0, 160.0), 150.0, 810.0)
-                            p.reset("Crosslower", ax, self.rng.uniform(345.0, 440.0))
-                            p.hp = p.max_hp * self.rng.uniform(0.82, 1.0)
-                            p.in_combat = True; p.time_since_combat = 0.0
-                        p.touched_mid = True
+                victim_ent = self.players[(0 if victim_team == 0 else 2) + victim_slot]
+                ally_ent = self.players[(0 if victim_team == 0 else 2) + (1 - victim_slot)]
+                opp_ents = [q for q in self.players if q.team != victim_team]
+                if rehop_phase:
+                    if door_region == "top":
+                        v_cell, vx, vy = "Crossupper", self.rng.uniform(430.0, 545.0), self.rng.uniform(440.0, 470.0)
+                    elif door_region == "left":
+                        v_cell, vx, vy = "Morale0A", self.rng.uniform(760.0, 835.0), self.rng.uniform(315.0, 365.0)
                     else:
-                        ex = _clamp(vx + self.rng.uniform(-90.0, 90.0), 140.0, 820.0)
-                        ey = _clamp(vy + self.rng.uniform(-25.0, 25.0), 315.0, 445.0)
-                        p.reset("Crosslower", ex, ey)
-                        p.hp = p.max_hp * self.rng.uniform(0.75, 1.0)
-                        p.in_combat = True; p.time_since_combat = 0.0
-                        p.touched_mid = True
+                        v_cell, vx, vy = "Morale1A", self.rng.uniform(125.0, 200.0), self.rng.uniform(315.0, 365.0)
+                    victim_ent.reset(v_cell, vx, vy)
+                    victim_ent.hp = victim_ent.max_hp * self.rng.uniform(0.38, 0.58)
+                    victim_ent.sp = self.rng.uniform(65.0, 100.0)
+                    victim_ent.in_combat = True; victim_ent.time_since_combat = 0.0
+                    victim_ent.touched_mid = True
+                    victim_ent.tactical_hop_origin = "Crosslower"
+                    victim_ent.tactical_hop_timer = self.rng.uniform(0.6, 2.0)
+                    victim_ent.tactical_break_cd = 8.0
+                    ally_ent.reset("Crosslower", self.rng.uniform(360.0, 600.0), self.rng.uniform(350.0, 430.0))
+                    ally_ent.hp = ally_ent.max_hp * self.rng.uniform(0.85, 1.0)
+                    ally_ent.in_combat = True; ally_ent.time_since_combat = 0.0
+                    ally_ent.touched_mid = True
+                    for opp in opp_ents:
+                        opp.reset("Crosslower", _clamp(ally_ent.x + self.rng.uniform(-90.0, 90.0), 150.0, 810.0), _clamp(ally_ent.y + self.rng.uniform(-25.0, 25.0), 320.0, 445.0))
+                        opp.hp = opp.max_hp * self.rng.uniform(0.70, 1.0)
+                        opp.in_combat = True; opp.time_since_combat = 0.0
+                        opp.touched_mid = True
+                        opp.auto_target_id = ally_ent.ent_id
+                        opp.sparring_sticky_target_id = ally_ent.ent_id
+                        opp.sparring_sticky_rem = self.rng.uniform(1.8, 2.6)
+                else:
+                    if door_region == "left":
+                        vx, vy = self.rng.uniform(150.0, 235.0), self.rng.uniform(315.0, 360.0)
+                    elif door_region == "top":
+                        vx, vy = self.rng.uniform(435.0, 540.0), self.rng.uniform(318.0, 355.0)
+                    else:
+                        vx, vy = self.rng.uniform(725.0, 810.0), self.rng.uniform(315.0, 360.0)
+                    victim_ent.reset("Crosslower", vx, vy)
+                    victim_ent.hp = victim_ent.max_hp * self.rng.uniform(0.36, 0.56)
+                    victim_ent.sp = self.rng.uniform(65.0, 100.0)
+                    victim_ent.in_combat = True; victim_ent.time_since_combat = 0.0
+                    victim_ent.touched_mid = True
+                    for opp in opp_ents:
+                        victim_ent.incoming_hits.append((0.0, opp.ent_id, victim_ent.max_hp * 0.14))
+                    ax = _clamp(vx + self.rng.uniform(-160.0, 160.0), 160.0, 800.0)
+                    ally_ent.reset("Crosslower", ax, self.rng.uniform(365.0, 445.0))
+                    ally_ent.hp = ally_ent.max_hp * self.rng.uniform(0.84, 1.0)
+                    ally_ent.in_combat = True; ally_ent.time_since_combat = 0.0
+                    ally_ent.touched_mid = True
+                    for opp in opp_ents:
+                        ex = _clamp(vx + self.rng.uniform(-80.0, 80.0), 140.0, 820.0)
+                        ey = _clamp(vy + self.rng.uniform(10.0, 45.0), 320.0, 445.0)
+                        opp.reset("Crosslower", ex, ey)
+                        opp.hp = opp.max_hp * self.rng.uniform(0.75, 1.0)
+                        opp.in_combat = True; opp.time_since_combat = 0.0
+                        opp.touched_mid = True
+                        opp.auto_target_id = victim_ent.ent_id
             else:
-                # Mid Brawl (50/50 left-right symmetric; 55% asymmetric HP + Thin Air for execute-vs-dodge reps!)
+                # Real-Physics Mid Brawl (24% share — replaces fake-physics Colosseum mix with zero physics conflict!)
                 swap_lr = self.rng.random() < 0.5
-                asym = (not self.is_1v1_episode) and (self.rng.random() < 0.55)
+                asym = (not self.is_1v1_episode) and (self.rng.random() < 0.60)
                 for p in self.players:
                     on_left = (p.team == 0) ^ swap_lr
                     px = self.rng.uniform(135.0, 450.0) if on_left else self.rng.uniform(510.0, 845.0)
@@ -976,6 +1015,8 @@ class BludrutTeamEnv:
         return best_door
 
     def _nearest_door_vec(self, me: TeamEntity) -> Tuple[float, float]:
+        if self.arena_colosseum and not self.colosseum_doors:
+            return 0.0, 0.0
         doors = [
             d for d in ROOM_DOORS.get(me.cell, [])
             if not (d.target_cell == "Enter0" and me.team != 0)
@@ -1694,7 +1735,13 @@ class BludrutTeamEnv:
         ent.time_since_combat += self.DT
         ent.in_combat = ent.time_since_combat < 10.0
 
-        # v6 Tick human target-reacquisition locks, prune 2s incoming pile-up hit window & 10s tactical disengage timer
+        # v6.1 Tick human target-reacquisition locks, sticky switch timers, pile-up window & 10s tactical disengage timer
+        if ent.tactical_break_cd > 0.0:
+            ent.tactical_break_cd = max(0.0, ent.tactical_break_cd - self.DT)
+        if ent.sparring_sticky_rem > 0.0:
+            ent.sparring_sticky_rem = max(0.0, ent.sparring_sticky_rem - self.DT)
+            if ent.sparring_sticky_rem <= 1e-4:
+                ent.sparring_sticky_target_id = ""
         if ent.target_reacq_lock:
             ent.target_reacq_lock = {k: v - self.DT for k, v in ent.target_reacq_lock.items() if v - self.DT > 1e-4}
         if ent.incoming_hits:
@@ -1840,6 +1887,17 @@ class BludrutTeamEnv:
                     ent.tactical_hop_origin = prev_cell
                     ent.tactical_hop_timer = 0.0
                     ent.recent_hop_timestamps = [t for t in ent.recent_hop_timestamps if self.match_time - t <= 8.0] + [self.match_time]
+                    # Purely objective target-break credit (un-farmable 10s CD): fires ONLY when breaking a genuine
+                    # 2-enemy pile-up focus while HP < 58% and ally is alive in prev_cell!
+                    if (not self.is_1v1_episode) and ent.tactical_break_cd <= 0.0 and ent.hp < 0.58 * ent.max_hp:
+                        recent_atks = {cid for ts, cid, _ in ent.incoming_hits if self.match_time - ts <= 2.0}
+                        ally_in_prev = any(
+                            a.is_active_in_match and a.is_alive and a.team == ent.team and a.ent_id != ent.ent_id and a.cell == prev_cell
+                            for a in self.players
+                        )
+                        if len(recent_atks) >= 2 and ally_in_prev:
+                            ent.step_tactical_break_bonus += 1.2
+                            ent.tactical_break_cd = 10.0
                 elif ent.tactical_hop_origin and door.target_cell == ent.tactical_hop_origin and ent.tactical_hop_timer < 10.0:
                     # Completed tactical hop-and-rehop within <10s! Clear hop state & suppress +1.50 r_nav farming.
                     ent.tactical_hop_origin = ""
@@ -1859,12 +1917,23 @@ class BludrutTeamEnv:
                     ent.can_enter_sz = False
                     ent.sz_reset_pending = False
 
-                # Real AQW Classic Target-Drop on cell departure + Human Re-Acquisition Delay upon entering enemy room!
+                # Real AQW Classic Target-Drop on cell departure + Human Sticky Switch + Re-Acquisition Delay!
                 enemies_in_dest = []
+                ally_left_in_prev = next(
+                    (
+                        a for a in self.players
+                        if a.is_active_in_match and a.is_alive and a.team == ent.team and a.ent_id != ent.ent_id and a.cell == prev_cell
+                    ),
+                    None,
+                )
                 for opp in self.players:
                     if opp.is_active_in_match and opp.team != ent.team:
                         if opp.auto_target_id == ent.ent_id:
                             opp.auto_target_id = ""
+                            # Realistic human target-switch: after target drops out of room, enemy clicks onto teammate & sticks ~1.6-2.6s!
+                            if opp.is_alive and opp.cell == prev_cell and ally_left_in_prev is not None:
+                                opp.sparring_sticky_target_id = ally_left_in_prev.ent_id
+                                opp.sparring_sticky_rem = self.rng.uniform(1.6, 2.6)
                         if opp.is_alive and opp.cell == ent.cell:
                             enemies_in_dest.append(opp)
                 if enemies_in_dest:
@@ -2345,6 +2414,9 @@ class BludrutTeamEnv:
         )
         if want_sz_reset and cell in (f"Enter{my_side}", f"Morale{my_side}C", f"Morale{my_side}B", f"Morale{my_side}A"):
             ratio = 0.0
+        # Zero zone penalty during active <10s tactical disengage hop so brief Crossupper/B1 re-hop isn't taxed!
+        if me.tactical_hop_origin and me.tactical_hop_timer < 10.0 and cell in ("Crossupper", f"Morale{my_side}A", f"Morale{opp_side}A"):
+            ratio = 0.0
         return ratio * 0.10 * self.DT
 
     def _compute_agent_reward(
@@ -2379,8 +2451,8 @@ class BludrutTeamEnv:
             + (me.step_ally_heal_done + 0.7 * me.step_ally_shield_done + 0.8 * me.step_self_heal_done) / norm_hp * 4.0
         )
 
-        # Zone, Non-OP Round Regulations, Buff/Sprint Economy & Safezone Reset Bonus
-        r_reg = self._compute_zone_reward(me) + me.step_wasted_buff_pen + me.step_sz_reset_bonus
+        # Zone, Non-OP Round Regulations, Buff/Sprint Economy, Safezone Reset & Objective Pile-Up Break Bonus
+        r_reg = self._compute_zone_reward(me) + me.step_wasted_buff_pen + me.step_sz_reset_bonus + me.step_tactical_break_bonus
         if me.illegal_sz_entered:
             r_reg -= 10.0
             me.illegal_sz_entered = False
@@ -2492,8 +2564,8 @@ class BludrutTeamEnv:
                         cur_sz_dist = math.hypot(sdx * FLOOR_WIDTH, sdy * FLOOR_HEIGHT)
                         r_nav += 0.012 * _clamp(prev_sz_door_dist - cur_sz_dist, -60.0, 60.0)
             elif nearest_e is not None and is_lagging_ally and not is_ooc_heal:
-                # Lagging ally gets regroup door progress toward front ally's cell
-                if me.cell != prev_cell and prev_ally_hops > 0:
+                # Lagging ally gets regroup door progress toward front ally's cell (suppress on <10s tactical re-hop!)
+                if me.cell != prev_cell and prev_ally_hops > 0 and (not me.tactical_hop_reentered_this_step):
                     new_a_hops = CELL_GRAPH_DIST.get((me.cell, prev_ally_goal), 9)
                     if new_a_hops < prev_ally_hops:
                         r_nav += 1.50

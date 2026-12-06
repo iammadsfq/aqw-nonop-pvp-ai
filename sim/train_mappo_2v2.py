@@ -576,17 +576,26 @@ def select_sparring_team_action(
 
     same_room_enemies = [e for e in enemies if e.cell == me.cell]
     if same_room_enemies:
-        if archetype in ("ReactiveCounter", "TacticalMacro"):
+        clickable_here = [e for e in same_room_enemies if me.target_reacq_lock.get(e.ent_id, 0.0) <= 0.0]
+        pool_here = clickable_here if clickable_here else same_room_enemies
+        sticky_ent = (
+            next((e for e in pool_here if e.ent_id == me.sparring_sticky_target_id), None)
+            if (me.sparring_sticky_rem > 0.0 and me.sparring_sticky_target_id)
+            else None
+        )
+        if sticky_ent is not None:
+            focus_enemy = sticky_ent
+        elif archetype in ("ReactiveCounter", "TacticalMacro"):
             def _rc_key(e: TeamEntity) -> float:
                 pen_og = 0.45 if ("On Guard" in e.active_auras and e.hp > 0.30 * e.max_hp) else 0.0
                 pen_dodge = 0.55 * max(0.0, e.dodge_rate - 0.22) if e.hp > 0.25 * e.max_hp else 0.0
                 sup_bonus = -0.15 if e.profile.is_support else 0.0
                 return (e.hp / e.max_hp) + pen_og + pen_dodge + sup_bonus
-            focus_enemy = min(same_room_enemies, key=_rc_key)
+            focus_enemy = min(pool_here, key=_rc_key)
         elif archetype == "FocusRushers":
-            focus_enemy = min(same_room_enemies, key=lambda e: (e.hp / e.max_hp) - (0.15 if e.profile.is_support else 0.0))
+            focus_enemy = min(pool_here, key=lambda e: (e.hp / e.max_hp) - (0.15 if e.profile.is_support else 0.0))
         else:
-            focus_enemy = min(same_room_enemies, key=lambda e: math.hypot(e.x - me.x, e.y - me.y))
+            focus_enemy = min(pool_here, key=lambda e: math.hypot(e.x - me.x, e.y - me.y))
     else:
         focus_enemy = min(enemies, key=lambda e: CELL_GRAPH_DIST.get((me.cell, e.cell), 9))
 
@@ -697,11 +706,32 @@ def select_sparring_team_action(
             mv = 2 if (m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 130.0) else 1
             return TeamActionSpec(combat_act, target_act, mv, tx, ty)
 
+    # Live-2v2 Critical-HP Tactical Disengage (even when round_active=True / can_enter_sz=False!):
+    # Mirrors real AQW players sprinting out through their own B1 door when <28% HP to escape & OOC heal!
+    doors_live = not (env.arena_colosseum and not env.colosseum_doors)
+    my_side = "0" if me.team == 0 else "1"
+    if (
+        doors_live
+        and (not env.is_1v1_episode)
+        and archetype in ("ReactiveCounter", "TacticalMacro", "KiteAndPoke", "ProtectSupport")
+        and me.hp < 0.28 * me.max_hp
+        and (not one_hit_enemy)
+        and same_room_enemies
+        and me.cell in ("Crosslower", f"Morale{my_side}A")
+    ):
+        esc_goal = f"Morale{my_side}A" if me.cell == "Crosslower" else f"Morale{my_side}B"
+        esc_door = env._best_door_to_goal(me, esc_goal)
+        if esc_door is not None:
+            dx_n, dy_n = env._door_rel_vec(me, esc_door)
+            tx, ty = _vec_to_dir_dist(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT)
+            mv = 2 if (m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 100.0) else 1
+            return TeamActionSpec(combat_act, target_act, mv, tx, ty)
+
     # Tactical Pile-Up Hop-Out by TacticalMacro / ReactiveCounter when focused by 2+ enemies in Mid!
     if (
         archetype in ("TacticalMacro", "ReactiveCounter")
         and (not env.is_1v1_episode)
-        and (not (env.arena_colosseum and not env.colosseum_doors))
+        and doors_live
         and me.cell == "Crosslower"
         and len(same_room_enemies) >= 2
         and len(allies) >= 2
@@ -717,6 +747,16 @@ def select_sparring_team_action(
                 return TeamActionSpec(combat_act, target_act, mv, tx, ty)
 
     if me.cell != focus_enemy.cell:
+        # If escaped out of Mid at critical HP (<32%) without enemy in room, briefly recover OOC before re-entering
+        if (
+            doors_live
+            and (not env.is_1v1_episode)
+            and archetype in ("ReactiveCounter", "TacticalMacro", "KiteAndPoke", "ProtectSupport")
+            and me.cell in (f"Morale{my_side}A", f"Morale{my_side}B")
+            and me.hp < 0.32 * me.max_hp
+            and env.round_stall_timer < 18.0
+        ):
+            return TeamActionSpec(combat_act, target_act, 0, 0.0, 0.0)
         other_allies = [a for a in allies if a.ent_id != me.ent_id]
         if other_allies and archetype in ("ReactiveCounter", "ProtectSupport", "TacticalMacro"):
             ally = other_allies[0]
