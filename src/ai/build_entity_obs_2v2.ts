@@ -1,5 +1,5 @@
 // src/ai/build_entity_obs_2v2.ts
-// 1:1 parity with sim/bludrut_team_env.py v6 (SELF_OBS_DIM=52, ENT_OBS_DIM=36, 3 slots = 160 dims for Unified 1v1+2v2).
+// 1:1 parity with sim/bludrut_team_env.py v6.2 (SELF_OBS_DIM=52, ENT_OBS_DIM=38, 3 slots = 166 dims for Unified 1v1+2v2).
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
 import {
   SCREEN_INDICES,
@@ -13,9 +13,9 @@ import {
 } from "../config/constants";
 
 export const TEAM_SELF_OBS_DIM = 52;
-export const TEAM_ENT_OBS_DIM = 36;
+export const TEAM_ENT_OBS_DIM = 38;
 export const TEAM_NUM_SLOTS_2V2 = 3; // [Ally0, Enemy0, Enemy1]
-export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 160
+export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 166
 
 const FLOOR_WIDTH = 895.0;
 const FLOOR_HEIGHT = 245.0;
@@ -376,7 +376,7 @@ export function buildTeamEntityObservation2v2(
   obs[50] = pileupAttackersNorm;
   obs[51] = recentDmgTakenFrac;
 
-  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (36 dims each)
+  // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (38 dims each)
   for (let si = 0; si < TEAM_NUM_SLOTS_2V2; si++) {
     const off = TEAM_SELF_OBS_DIM + si * TEAM_ENT_OBS_DIM;
     const ent = slots[si];
@@ -398,6 +398,8 @@ export function buildTeamEntityObservation2v2(
     let entVx = 0.0;
     let entVy = 0.0;
     let isSprinting = 0.0;
+    let entDoorDx = 0.0;
+    let entDoorDy = 0.0;
 
     if (sameCell) {
       const dx = ent.x - myX;
@@ -411,6 +413,11 @@ export function buildTeamEntityObservation2v2(
       entVx = Math.min(1.0, Math.max(-1.0, (ent.vx ?? 0.0) / VEL_NORM_PX_S));
       entVy = Math.min(1.0, Math.max(-1.0, (ent.vy ?? 0.0) / VEL_NORM_PX_S));
       isSprinting = Math.hypot(ent.vx ?? 0.0, ent.vy ?? 0.0) > 220.0 ? 1.0 : 0.0;
+    } else if (ent.alive) {
+      const entDoor = bestDoorToGoal(myCell, self.pvpTeam, entCell);
+      if (entDoor) {
+        [entDoorDx, entDoorDy] = doorRelVec(myCell, myX, myY, entDoor, true);
+      }
     }
 
     let hasBuffOrHot = ent.shieldHp > 0;
@@ -456,6 +463,8 @@ export function buildTeamEntityObservation2v2(
     obs[off + 33] = Math.min(1.0, Math.max(0.0, ent.sp_norm));
     obs[off + 34] = isSprinting;
     obs[off + 35] = executeUrgency;
+    obs[off + 36] = entDoorDx;
+    obs[off + 37] = entDoorDy;
   }
 
   for (let i = 0; i < obs.length; i++) {

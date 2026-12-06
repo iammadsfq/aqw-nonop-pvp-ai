@@ -373,7 +373,7 @@ export function inferTeam2v2Decision(
 
   const wSelfIn = get("self_encoder.0.weight").shape[1]!;
   const wEntIn = get("entity_encoder.0.weight").shape[1]!;
-  const isV5Obs = (wSelfIn === TEAM_SELF_OBS_DIM || wSelfIn === 50) && wEntIn === TEAM_ENT_OBS_DIM;
+  const isV5Obs = (wSelfIn === TEAM_SELF_OBS_DIM || wSelfIn === 50) && (wEntIn === TEAM_ENT_OBS_DIM || wEntIn === 36);
   const isV3OrV4Obs = wSelfIn === 43 && wEntIn === 32;
 
   const selfObsSlice = isV5Obs
@@ -405,7 +405,7 @@ export function inferTeam2v2Decision(
     entValidArr.push(isValid);
     entAllyArr.push(isAlly);
     const entSlice = isV5Obs
-      ? obs.subarray(off, off + TEAM_ENT_OBS_DIM)
+      ? obs.subarray(off, off + wEntIn)
       : isV3OrV4Obs
         ? obs.subarray(off, off + 32)
         : (() => {

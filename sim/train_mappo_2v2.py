@@ -92,6 +92,91 @@ def decode_cartesian_move(move_act: int, dx_idx: int, dy_idx: int) -> Tuple[floa
     return px / MAX_DISP_PX, py / MAX_DISP_PX
 
 
+def _quantize_vec_to_cartesian_bins(
+    dx_px: float, dy_px: float, want_sprint: bool, m_mask: np.ndarray
+) -> Tuple[int, int, int]:
+    """Maps desired pixel displacement (dx_px, dy_px) to nearest legal discrete Cartesian bins."""
+    m_tgt = 2 if (want_sprint and bool(m_mask[2])) else (1 if bool(m_mask[1]) else 0)
+    if m_tgt == 0:
+        return 0, ZERO_DX_IDX, ZERO_DY_IDX
+    dx_tgt = min(range(NUM_DX_BINS), key=lambda i: abs(MOVE_DX_PX[i] - dx_px))
+    dy_cands = [j for j in range(NUM_DY_BINS) if not (dx_tgt == ZERO_DX_IDX and j == ZERO_DY_IDX)]
+    dy_tgt = min(dy_cands, key=lambda j: abs(MOVE_DY_PX[j] - dy_px))
+    return m_tgt, dx_tgt, dy_tgt
+
+
+def compute_jumpstart_move_target(
+    env: BludrutTeamEnv, me: TeamEntity, m_mask: np.ndarray
+) -> Tuple[bool, int, int, int]:
+    """
+    Jump-Start RL Mini-Demo target ONLY for the 2 multi-step exploration barriers (annealed to 0.0 early):
+      1. Pile-Up Hop-Out Escape: >=2 enemy attackers in last 2s & HP < 56% & ally in Crosslower & near door (<=260px)
+      2. Chase Fleeing Weak B vs Healthy Bodyblocker A: enemy B < 30% HP fleeing (>160px or 1 hop away) while A > 55% HP in room
+    Never alters inference (pure end-to-end RL weights) and leaves combat_head/target_head 100% untouched.
+    """
+    if (
+        env.is_1v1_episode
+        or (env.arena_colosseum and not env.colosseum_doors)
+        or (not me.is_active_in_match)
+        or (not me.is_alive)
+        or me.is_stunned
+        or me.is_resting
+        or (not bool(m_mask[1]))
+    ):
+        return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
+
+    enemies = [p for p in env.players if p.team != me.team and p.is_active_in_match and p.is_alive]
+    if not enemies:
+        return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
+
+    same_room_enemies = [e for e in enemies if e.cell == me.cell]
+    one_hit_here = any(e.hp < 0.22 * e.max_hp for e in same_room_enemies)
+
+    # Tactic 1: Pile-Up Hop-Out Escape via nearest door in Crosslower
+    ally = env._active_alive_ally(me)
+    if (
+        me.cell == "Crosslower"
+        and ally is not None
+        and ally.cell == "Crosslower"
+        and len(same_room_enemies) >= 2
+        and me.hp < 0.56 * me.max_hp
+        and (not one_hit_here)
+    ):
+        recent_atks = {cid for ts, cid, _ in me.incoming_hits if env.match_time - ts <= 2.0}
+        if len(recent_atks) >= 2:
+            ndx, ndy = env._nearest_door_vec(me)
+            dx_px, dy_px = ndx * FLOOR_WIDTH, ndy * FLOOR_HEIGHT
+            dist_px = math.hypot(dx_px, dy_px)
+            if 1.0 < dist_px <= 260.0:
+                m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 95.0, m_mask)
+                return True, m_t, dx_t, dy_t
+
+    # Tactic 2: Chase Fleeing Critical Enemy B (<30% HP) past Healthy Bodyblocker A (>55% HP)
+    if me.hp > 0.45 * me.max_hp and len(enemies) >= 2:
+        crit_es = [e for e in enemies if e.hp < 0.30 * e.max_hp]
+        healthy_here = [e for e in same_room_enemies if e.hp > 0.55 * e.max_hp]
+        if crit_es and healthy_here:
+            eb = min(crit_es, key=lambda e: (CELL_GRAPH_DIST.get((me.cell, e.cell), 9), e.hp / max(1.0, e.max_hp)))
+            hops_b = CELL_GRAPH_DIST.get((me.cell, eb.cell), 9)
+            if eb.cell == me.cell:
+                dx_px, dy_px = eb.x - me.x, eb.y - me.y
+                dist_px = math.hypot(dx_px, dy_px)
+                if dist_px > 160.0:
+                    m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, True, m_mask)
+                    return True, m_t, dx_t, dy_t
+            elif hops_b == 1:
+                chase_door = env._best_door_to_goal(me, eb.cell)
+                if chase_door is not None:
+                    ddx, ddy = env._door_rel_vec(me, chase_door)
+                    dx_px, dy_px = ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT
+                    dist_px = math.hypot(dx_px, dy_px)
+                    if dist_px > 1.0:
+                        m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 110.0, m_mask)
+                        return True, m_t, dx_t, dy_t
+
+    return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
+
+
 def _ortho_init(layer: nn.Linear, std: float = math.sqrt(2.0)) -> nn.Linear:
     nn.init.orthogonal_(layer.weight, std)
     nn.init.constant_(layer.bias, 0.0)
@@ -489,6 +574,9 @@ class TeamEntityPointerActorCritic(nn.Module):
         dx_act: Optional[torch.Tensor] = None,
         dy_act: Optional[torch.Tensor] = None,
         dones: Optional[torch.Tensor] = None,
+        demo_m: Optional[torch.Tensor] = None,
+        demo_dx: Optional[torch.Tensor] = None,
+        demo_dy: Optional[torch.Tensor] = None,
     ):
         head_in, cand_emb, h_out = self.encode_backbone(obs, h_in, dones)
         cls_id, role_id = self._get_cls_and_role(obs)
@@ -545,6 +633,16 @@ class TeamEntityPointerActorCritic(nn.Module):
         if hc_in is None:
             hc_in = torch.zeros_like(h_in)
         value, hc_out = self.encode_critic(critic_obs, hc_in, dones)
+        if demo_m is not None and demo_dx is not None and demo_dy is not None:
+            # Teacher-forced Cartesian move BC NLL per timestep (zero extra backbone forward pass!)
+            bc_ce_m = F.cross_entropy(m_logits.reshape(-1, 3), demo_m.reshape(-1), reduction="none").view_as(demo_m)
+            bc_dx_logits = self._compute_dx_logits(head_in, demo_m, role_id)
+            bc_ce_dx = F.cross_entropy(bc_dx_logits.reshape(-1, NUM_DX_BINS), demo_dx.reshape(-1), reduction="none").view_as(demo_dx)
+            bc_dy_logits = self._compute_dy_logits(head_in, demo_m, demo_dx, role_id)
+            bc_ce_dy = F.cross_entropy(bc_dy_logits.reshape(-1, NUM_DY_BINS), demo_dy.reshape(-1), reduction="none").view_as(demo_dy)
+            bc_moving = (demo_m > 0).float()
+            bc_nll = bc_ce_m + 0.50 * bc_ce_dx * bc_moving + 0.50 * bc_ce_dy * bc_moving
+            return c_act, t_act, m_act, dx_act, dy_act, log_prob, entropy, value, h_out, hc_out, bc_nll
         return c_act, t_act, m_act, dx_act, dy_act, log_prob, entropy, value, h_out, hc_out
 
 
@@ -1399,6 +1497,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     buf_rew = np.zeros((B, T), dtype=np.float32)
     buf_done = np.zeros((B, T), dtype=np.float32)
     buf_active = np.zeros((B, T), dtype=np.float32)
+    buf_demo_mask = np.zeros((B, T), dtype=np.float32)
+    buf_demo_m = np.zeros((B, T), dtype=np.int64)
+    buf_demo_dx = np.zeros((B, T), dtype=np.int64)
+    buf_demo_dy = np.zeros((B, T), dtype=np.int64)
     buf_h_init = np.zeros((B, args.hidden_dim), dtype=np.float32)
     buf_hc_init = np.zeros((B, args.hidden_dim), dtype=np.float32)
 
@@ -1429,6 +1531,14 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 pg["lr"] = cur_lr * pg.get("lr_mult", 1.0)
         cur_ent_coef = args.ent_coef * (1.0 - 0.55 * frac)
         cur_sp_prob = args.selfplay_prob if upd >= args.selfplay_warmup else 0.0
+        if (not in_critic_warmup) and args.bc_coef > 0.0 and upd <= args.bc_anneal_end:
+            bc_span = max(1, args.bc_anneal_end - args.critic_warmup)
+            bc_prog = (upd - args.critic_warmup - 1) / float(bc_span)
+            cur_bc_coef = args.bc_coef * max(0.0, 1.0 - bc_prog)
+        else:
+            cur_bc_coef = 0.0
+        if cur_bc_coef <= 0.0:
+            buf_demo_mask.fill(0.0)
 
         # Refresh PFSP self-play league pool (snapshot every 15 updates, rotate opp every 5 updates!)
         if cur_sp_prob > 0.0:
@@ -1467,6 +1577,12 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                         cm, tm, mm = env.compute_masks(env.players[pi])
                         cur_cm[bi], cur_tm[bi], cur_mm[bi] = cm, tm, mm
                         buf_active[bi, t] = 1.0 if env.players[pi].is_active_in_match else 0.0
+                        if cur_bc_coef > 0.0:
+                            has_d, dm, ddx, ddy = compute_jumpstart_move_target(env, env.players[pi], mm)
+                            buf_demo_mask[bi, t] = 1.0 if has_d else 0.0
+                            buf_demo_m[bi, t] = dm
+                            buf_demo_dx[bi, t] = ddx
+                            buf_demo_dy[bi, t] = ddy
 
                 buf_obs[:, t] = cur_obs
                 buf_cobs[:, t] = cur_cobs
@@ -1675,24 +1791,40 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
         s_ret = torch.tensor(ret_norm.reshape(N_seq, chunk_len), device=device)
         s_done = torch.tensor(buf_done.reshape(N_seq, chunk_len), device=device)
         s_active = torch.tensor(buf_active.reshape(N_seq, chunk_len), device=device)
+        s_demo_mask = torch.tensor(buf_demo_mask.reshape(N_seq, chunk_len), device=device) if cur_bc_coef > 0.0 else None
+        s_demo_m = torch.tensor(buf_demo_m.reshape(N_seq, chunk_len), device=device) if cur_bc_coef > 0.0 else None
+        s_demo_dx = torch.tensor(buf_demo_dx.reshape(N_seq, chunk_len), device=device) if cur_bc_coef > 0.0 else None
+        s_demo_dy = torch.tensor(buf_demo_dy.reshape(N_seq, chunk_len), device=device) if cur_bc_coef > 0.0 else None
         s_h = chunk_h.reshape(N_seq, args.hidden_dim)
         s_hc = chunk_hc.reshape(N_seq, args.hidden_dim)
 
         mb_size = max(1, N_seq // args.num_minibatches)
-        approx_kl_val = pg_loss_val = vf_loss_val = ent_val = 0.0
+        approx_kl_val = pg_loss_val = vf_loss_val = ent_val = bc_loss_val = 0.0
+        demo_cnt_upd = int(buf_demo_mask.sum()) if cur_bc_coef > 0.0 else 0
         early_stop = False
 
         for _ in range(args.ppo_epochs):
             perm = torch.randperm(N_seq, device=device)
             for start in range(0, N_seq, mb_size):
                 idx = perm[start:start + mb_size]
-                _, _, _, _, _, new_lp, ent, new_val, _, _ = policy.get_action_and_value(
-                    s_obs[idx], s_h[idx].unsqueeze(0),
-                    s_cm[idx], s_tm[idx], s_mm[idx], s_cobs[idx],
-                    hc_in=s_hc[idx].unsqueeze(0),
-                    c_act=s_ca[idx], t_act=s_ta[idx], m_act=s_ma[idx],
-                    dx_act=s_dx[idx], dy_act=s_dy[idx], dones=s_done[idx],
-                )
+                if cur_bc_coef > 0.0 and s_demo_mask is not None and s_demo_m is not None and s_demo_dx is not None and s_demo_dy is not None:
+                    _, _, _, _, _, new_lp, ent, new_val, _, _, bc_nll = policy.get_action_and_value(
+                        s_obs[idx], s_h[idx].unsqueeze(0),
+                        s_cm[idx], s_tm[idx], s_mm[idx], s_cobs[idx],
+                        hc_in=s_hc[idx].unsqueeze(0),
+                        c_act=s_ca[idx], t_act=s_ta[idx], m_act=s_ma[idx],
+                        dx_act=s_dx[idx], dy_act=s_dy[idx], dones=s_done[idx],
+                        demo_m=s_demo_m[idx], demo_dx=s_demo_dx[idx], demo_dy=s_demo_dy[idx],
+                    )
+                else:
+                    _, _, _, _, _, new_lp, ent, new_val, _, _ = policy.get_action_and_value(
+                        s_obs[idx], s_h[idx].unsqueeze(0),
+                        s_cm[idx], s_tm[idx], s_mm[idx], s_cobs[idx],
+                        hc_in=s_hc[idx].unsqueeze(0),
+                        c_act=s_ca[idx], t_act=s_ta[idx], m_act=s_ma[idx],
+                        dx_act=s_dx[idx], dy_act=s_dy[idx], dones=s_done[idx],
+                    )
+                    bc_nll = None
                 act_m = s_active[idx]
                 act_den = act_m.sum().clamp(min=1.0)
 
@@ -1714,10 +1846,19 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 vf_loss = 0.5 * (torch.max(vf1, vf2) * act_m).sum() / act_den
 
                 ent_loss = (ent * act_m).sum() / act_den
+                bc_term = torch.tensor(0.0, device=device)
+                if (not in_critic_warmup) and cur_bc_coef > 0.0 and bc_nll is not None and s_demo_mask is not None:
+                    dm_mb = s_demo_mask[idx] * act_m
+                    dm_sum = dm_mb.sum()
+                    if dm_sum.item() > 0.5:
+                        bc_mean = (bc_nll * dm_mb).sum() / dm_sum.clamp(min=1.0)
+                        dm_scale = min(1.0, dm_sum.item() / 16.0)
+                        bc_term = (cur_bc_coef * dm_scale) * bc_mean
+                        bc_loss_val = bc_mean.item()
                 if in_critic_warmup:
                     loss = args.vf_coef * vf_loss
                 else:
-                    loss = pg_loss + args.vf_coef * vf_loss - cur_ent_coef * ent_loss
+                    loss = pg_loss + args.vf_coef * vf_loss - cur_ent_coef * ent_loss + bc_term
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -1739,8 +1880,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             sps = (upd * B * T) / elapsed
             roll_wr = (sum(recent_wins) / len(recent_wins) * 100.0) if recent_wins else 0.0
             anc_str = f" AncWR={anchor_wins/anchor_games*100:4.0f}%({int(anchor_games)})" if anchor_games > 0 else ""
+            bc_str = f" BC={bc_loss_val:.2f}({demo_cnt_upd},c={cur_bc_coef:.2f})" if cur_bc_coef > 0.0 else ""
             print(
-                f"U{upd:04d}/{args.num_updates} | SPS={sps:6.0f} | RollWR={roll_wr:5.1f}%{anc_str} | "
+                f"U{upd:04d}/{args.num_updates} | SPS={sps:6.0f} | RollWR={roll_wr:5.1f}%{anc_str}{bc_str} | "
                 f"PG={pg_loss_val:+.4f} VF={vf_loss_val:.3f} Ent={ent_val:.2f} KL={approx_kl_val:.4f}",
                 flush=True,
             )
@@ -1831,6 +1973,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--league-anchor-prob", type=float, default=0.0)
     p.add_argument("--critic-warmup", type=int, default=0)
     p.add_argument("--colosseum-mix", type=float, default=0.0)
+    p.add_argument("--bc-coef", type=float, default=0.0)
+    p.add_argument("--bc-anneal-end", type=int, default=0)
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--soften-combat-head", type=float, default=1.0)

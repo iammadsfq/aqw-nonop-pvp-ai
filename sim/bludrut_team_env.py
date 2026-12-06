@@ -121,7 +121,7 @@ SIM_TIMESTEP = 0.10
 DEFAULT_MAX_MATCH_TIME = 1200.0
 
 SELF_OBS_DIM = 52
-ENT_OBS_DIM = 36
+ENT_OBS_DIM = 38
 VEL_NORM_PX_S = 480.0
 PRIV_PER_SLOT_DIM = 5   # 4 CDs + SP
 GLOBAL_CRITIC_EXTRA = 13
@@ -1207,11 +1207,17 @@ class BludrutTeamEnv:
             ent_vx = _clamp(other.vx / VEL_NORM_PX_S, -1.0, 1.0)
             ent_vy = _clamp(other.vy / VEL_NORM_PX_S, -1.0, 1.0)
             is_sprinting = 1.0 if math.hypot(other.vx, other.vy) > 220.0 else 0.0
+            ent_door_dx = ent_door_dy = 0.0
         else:
             rel_x = rel_y = melee_dx = melee_dy = 0.0
             in_melee = in_ranged = 0.0
             ent_vx = ent_vy = 0.0
             is_sprinting = 0.0
+            if other.is_alive and not (self.arena_colosseum and not self.colosseum_doors):
+                ent_door = self._best_door_to_goal(me, other.cell)
+                ent_door_dx, ent_door_dy = self._door_rel_vec(me, ent_door) if ent_door else (0.0, 0.0)
+            else:
+                ent_door_dx = ent_door_dy = 0.0
 
         role_support_flag = 1.0 if other.profile.is_support else (0.5 if other.profile.is_tank else 0.0)
         ent_class_oh = [1.0 if i == other.profile.class_id else 0.0 for i in range(NUM_CLASSES)]
@@ -1253,6 +1259,8 @@ class BludrutTeamEnv:
             other.sp / max(1.0, other.max_sp),
             is_sprinting,
             execute_urgency,
+            ent_door_dx,
+            ent_door_dy,
         ]
 
     def get_obs(self, me: TeamEntity) -> np.ndarray:
