@@ -116,6 +116,8 @@ export class EntityTracker {
   // v5 Non-OP Round Lifecycle & Safezone Reset Lock (1:1 with sim/bludrut_team_env.py)
   private selfCanEnterSz: boolean = false;
   private roundActive: boolean = true;
+  // v6 Pile-Up Focus Pressure ring buffer (1:1 with sim/bludrut_team_env.py obs[50:52])
+  private selfIncomingHits: Array<{ ts: number; caster: string; dmg: number }> = [];
 
   constructor() {
     this.initListeners();
@@ -245,6 +247,7 @@ export class EntityTracker {
     this.lastCombatTs = 0;
     this.selfCanEnterSz = false;
     this.roundActive = true;
+    this.selfIncomingHits = [];
 
     if (typeof dataObj.pvpTeam === "number") {
       this.myPvpTeam = dataObj.pvpTeam;
@@ -449,6 +452,18 @@ export class EntityTracker {
           anyPvpDmg = true;
           if (this.myUsername && (caster === this.myUsername || tgt === this.myUsername)) {
             this.lastCombatTs = Date.now();
+          }
+          if (this.myUsername && tgt === this.myUsername) {
+            const hpDmg = typeof h?.hp === "number" ? h.hp : 0;
+            const casterEnt = this.entities.get(caster);
+            const isEnemyPlayer =
+              !casterEnt ||
+              casterEnt.pvpTeam === -1 ||
+              this.myPvpTeam === -1 ||
+              casterEnt.pvpTeam !== this.myPvpTeam;
+            if (hpDmg > 0 && isEnemyPlayer) {
+              this.selfIncomingHits.push({ ts: Date.now(), caster, dmg: hpDmg });
+            }
           }
         }
       }
@@ -687,6 +702,7 @@ export class EntityTracker {
       this.roundActive = false;
       if (this.myUsername && ent.username === this.myUsername) {
         this.selfCanEnterSz = false;
+        this.selfIncomingHits = [];
       } else {
         const selfEnt = this.entities.get(this.myUsername);
         if (!selfEnt || selfEnt.alive) {
@@ -1049,6 +1065,31 @@ export class EntityTracker {
 
   public setCanEnterSzForTest(val: boolean): void {
     this.selfCanEnterSz = val;
+  }
+
+  public getSelfPileupMetrics(maxHp: number): [number, number] {
+    const now = Date.now();
+    if (this.selfIncomingHits.length > 0) {
+      this.selfIncomingHits = this.selfIncomingHits.filter((h) => now - h.ts <= 2000);
+    }
+    const distinct = new Set<string>();
+    let dmg15 = 0.0;
+    for (const h of this.selfIncomingHits) {
+      distinct.add(h.caster);
+      if (now - h.ts <= 1500) dmg15 += h.dmg;
+    }
+    const attackersNorm = Math.min(1.0, Math.max(0.0, distinct.size / 2.0));
+    const dmgFrac = Math.min(1.0, Math.max(0.0, dmg15 / Math.max(1.0, 0.35 * maxHp)));
+    return [attackersNorm, dmgFrac];
+  }
+
+  public setSelfIncomingHitsForTest(hits: Array<{ ageSec: number; caster: string; dmg: number }>): void {
+    const now = Date.now();
+    this.selfIncomingHits = hits.map((h) => ({
+      ts: now - h.ageSec * 1000.0,
+      caster: h.caster,
+      dmg: h.dmg,
+    }));
   }
 
   public getConfirmedSkillTs(skillIndex: number): number {

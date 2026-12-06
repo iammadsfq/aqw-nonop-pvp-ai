@@ -373,11 +373,11 @@ export function inferTeam2v2Decision(
 
   const wSelfIn = get("self_encoder.0.weight").shape[1]!;
   const wEntIn = get("entity_encoder.0.weight").shape[1]!;
-  const isV5Obs = wSelfIn === TEAM_SELF_OBS_DIM && wEntIn === TEAM_ENT_OBS_DIM;
+  const isV5Obs = (wSelfIn === TEAM_SELF_OBS_DIM || wSelfIn === 50) && wEntIn === TEAM_ENT_OBS_DIM;
   const isV3OrV4Obs = wSelfIn === 43 && wEntIn === 32;
 
   const selfObsSlice = isV5Obs
-    ? obs.subarray(0, TEAM_SELF_OBS_DIM)
+    ? obs.subarray(0, wSelfIn)
     : isV3OrV4Obs
       ? obs.subarray(0, 43)
       : (() => {

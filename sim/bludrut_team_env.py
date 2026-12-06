@@ -120,7 +120,7 @@ MAX_DISP_PX = 300.0
 SIM_TIMESTEP = 0.10
 DEFAULT_MAX_MATCH_TIME = 1200.0
 
-SELF_OBS_DIM = 50
+SELF_OBS_DIM = 52
 ENT_OBS_DIM = 36
 VEL_NORM_PX_S = 480.0
 PRIV_PER_SLOT_DIM = 5   # 4 CDs + SP
@@ -245,6 +245,13 @@ class TeamEntity:
     respawn_timer: float = 0.0
     is_resting: bool = False
     same_room_out_rng_sec: float = 0.0
+    # v6 Tactical Disengage (<10s), Human Target-Drop/Re-Acq Delay & Pile-Up Focus Sensors
+    tactical_hop_origin: str = ""
+    tactical_hop_timer: float = 0.0
+    tactical_hop_reentered_this_step: bool = False
+    recent_hop_timestamps: List[float] = field(default_factory=list)
+    target_reacq_lock: Dict[str, float] = field(default_factory=dict)
+    incoming_hits: List[Tuple[float, str, float]] = field(default_factory=list)
 
     # Committed Point-and-Click Movement (AQW Flash Physics)
     dest_x: float = 0.0
@@ -387,6 +394,12 @@ class TeamEntity:
         self.sprint_rem = 0.0
         self.is_resting = False
         self.same_room_out_rng_sec = 0.0
+        self.tactical_hop_origin = ""
+        self.tactical_hop_timer = 0.0
+        self.tactical_hop_reentered_this_step = False
+        self.recent_hop_timestamps.clear()
+        self.target_reacq_lock.clear()
+        self.incoming_hits.clear()
         self.dest_x = x
         self.dest_y = y
         self.move_speed = 0.0
@@ -406,6 +419,7 @@ class TeamEntity:
         self.step_wasted_buff_pen = 0.0
         self.step_sz_reset_bonus = 0.0
         self.step_sprint_started = False
+        self.tactical_hop_reentered_this_step = False
 
 
 # ==============================================================================
@@ -702,11 +716,11 @@ class BludrutTeamEnv:
                         p.reset(c, self.rng.uniform(160.0, 800.0), self.rng.uniform(325.0, 430.0))
                         p.touched_mid = True
         else:
-            # Stage 3 v5: Higher-Order Tactical Non-OP Round Curriculum
-            # 25% Mid vs B1 | 15% Lagging-Ally Regroup | 20% Safezone Opening
-            # 20% Post-Kill Crisis / 1v2 Low-HP SZ Reset & Chase | 20% Mid Brawl (50% Asymmetric HP+ThinAir)
+            # Stage 3 v6: Human-Faithful Higher-Order Tactical Non-OP Curriculum
+            # 18% Mid vs B1 | 10% Regroup | 18% Safezone Opening | 18% SZ Reset
+            # 12% Chase Fleeing Weak B vs Healthy Bodyblocker A | 12% Pile-Up Hop-Rehop | 12% Mid Brawl
             r_spawn = self.rng.random()
-            if r_spawn < 0.25 or (self.is_1v1_episode and r_spawn < 0.35):
+            if r_spawn < 0.18 or (self.is_1v1_episode and r_spawn < 0.30):
                 # 1 team holds Mid (Crosslower), other team stages together in their B1 (Morale0A / Morale1A)
                 mid_team = self.rng.choice((0, 1))
                 for p in self.players:
@@ -720,7 +734,7 @@ class BludrutTeamEnv:
                         py = self.rng.uniform(325.0, 435.0)
                         p.reset(b1_cell, px, py)
                     p.touched_mid = True
-            elif r_spawn < 0.37 and not self.is_1v1_episode:
+            elif r_spawn < 0.28 and not self.is_1v1_episode:
                 # Lagging-Ally Regroup Start (2v2): 1 ally ready at B1, 1 ally 1-2 rooms behind, enemies in Mid
                 lag_team = self.rng.choice((0, 1))
                 lag_slot = self.rng.choice((0, 1))
@@ -735,19 +749,18 @@ class BludrutTeamEnv:
                             c = f"Morale{side}A"
                         p.reset(c, self.rng.uniform(220.0, 740.0), self.rng.uniform(325.0, 435.0))
                     p.touched_mid = True
-            elif r_spawn < 0.55:
+            elif r_spawn < 0.46:
                 # Official Safezone Opening (Enter0 vs Enter1) — trains Buff & Sprint discipline!
                 for p in self.players:
                     sz = "Enter0" if p.team == 0 else "Enter1"
                     jitter = (p.slot_in_team - 0.5) * 35.0
                     p.reset(sz, SAFEZONE_SPAWN[sz]["x"] + jitter, SAFEZONE_SPAWN[sz]["y"])
-            elif r_spawn < 0.80:
-                # v5.1 Reverse Curriculum Safezone Reset (Backward Chaining: B3 -> B2 -> B1 -> Crosslower) + Sprint Chase!
+            elif r_spawn < 0.64:
+                # Reverse Curriculum Safezone Reset (Backward Chaining: B3 -> B2 -> B1 -> Crosslower) + Sprint Chase!
                 self.round_active = False
                 crisis_team = self.rng.choice((0, 1))
                 dead_slot = 1 if self.is_1v1_episode else self.rng.choice((0, 1))
                 d_roll = self.rng.random()
-                # 32% B3 (1 door to SZ), 28% B2 (2 doors), 40% B1/Crosslower (3-4 doors; half post-kill clear, half 1v2 chase!)
                 post_kill_clear = (d_roll >= 0.60) and (self.rng.random() < 0.50)
                 for p in self.players:
                     if p.team == crisis_team:
@@ -783,7 +796,6 @@ class BludrutTeamEnv:
                         opp_sz = "Enter0" if p.team == 0 else "Enter1"
                         opp_side = "0" if p.team == 0 else "1"
                         if post_kill_clear:
-                            # Enemies just died and are respawning -> pure Post-Kill Low-HP SZ Reset!
                             p.reset(opp_sz, SAFEZONE_SPAWN[opp_sz]["x"], SAFEZONE_SPAWN[opp_sz]["y"])
                             p.is_alive = False
                             p.hp = 0.0
@@ -803,8 +815,79 @@ class BludrutTeamEnv:
                                     name="Thin Air", duration_rem=24.0, stacks=self.rng.randint(2, 5), max_stacks=6,
                                     effects={"tdo": 0.05, "tha": 0.05}, source_id=p.ent_id,
                                 )
+            elif r_spawn < 0.76 and not self.is_1v1_episode:
+                # v6 Scenario A: Chase Fleeing Critical Enemy B vs Healthy Bodyblocker A in Melee!
+                hunter_team = self.rng.choice((0, 1))
+                flee_slot = self.rng.choice((0, 1))
+                for p in self.players:
+                    if p.team == hunter_team:
+                        px = self.rng.uniform(360.0, 560.0)
+                        py = self.rng.uniform(345.0, 420.0)
+                        p.reset("Crosslower", px, py)
+                        p.hp = p.max_hp * self.rng.uniform(0.75, 1.0)
+                        p.sp = self.rng.uniform(75.0, 100.0)
+                        p.in_combat = True; p.time_since_combat = 0.0
+                        p.touched_mid = True
+                    else:
+                        if p.slot_in_team == flee_slot:
+                            # Critical-HP Enemy B fleeing toward their exit door (320-480px away!)
+                            px = self.rng.uniform(160.0, 260.0) if p.team == 0 else self.rng.uniform(700.0, 810.0)
+                            py = self.rng.uniform(310.0, 380.0)
+                            p.reset("Crosslower", px, py)
+                            p.hp = p.max_hp * self.rng.uniform(0.16, 0.30)
+                            p.sp = self.rng.uniform(50.0, 90.0)
+                            p.can_enter_sz = True
+                            p.sz_reset_pending = True
+                            p.vx = -320.0 if p.team == 0 else 320.0
+                        else:
+                            # Healthy Bodyblocker Enemy A right in melee range!
+                            px = self.rng.uniform(400.0, 560.0)
+                            py = self.rng.uniform(350.0, 420.0)
+                            p.reset("Crosslower", px, py)
+                            p.hp = p.max_hp * self.rng.uniform(0.80, 1.0)
+                            if p.role_name == "Classic Ninja" and self.rng.random() < 0.65:
+                                p.active_auras["Thin Air"] = TeamAura(
+                                    name="Thin Air", duration_rem=24.0, stacks=self.rng.randint(3, 6), max_stacks=6,
+                                    effects={"tdo": 0.05, "tha": 0.05}, source_id=p.ent_id,
+                                )
+                        p.in_combat = True; p.time_since_combat = 0.0
+                        p.touched_mid = True
+            elif r_spawn < 0.88 and not self.is_1v1_episode:
+                # v6 Scenario B: Pile-Up Focus Survival (Hop & Rehop near Crossupper / Morale0A / Morale1A door!)
+                victim_team = self.rng.choice((0, 1))
+                victim_slot = self.rng.choice((0, 1))
+                door_region = self.rng.choice(("left", "top", "right"))
+                if door_region == "left":
+                    vx, vy = self.rng.uniform(165.0, 300.0), self.rng.uniform(325.0, 395.0)
+                elif door_region == "top":
+                    vx, vy = self.rng.uniform(410.0, 565.0), self.rng.uniform(325.0, 395.0)
+                else:
+                    vx, vy = self.rng.uniform(660.0, 795.0), self.rng.uniform(325.0, 395.0)
+                opp_ids = [q.ent_id for q in self.players if q.team != victim_team]
+                for p in self.players:
+                    if p.team == victim_team:
+                        if p.slot_in_team == victim_slot:
+                            p.reset("Crosslower", vx, vy)
+                            p.hp = p.max_hp * self.rng.uniform(0.38, 0.62)
+                            p.sp = self.rng.uniform(60.0, 100.0)
+                            p.in_combat = True; p.time_since_combat = 0.0
+                            for oid in opp_ids:
+                                p.incoming_hits.append((0.0, oid, p.max_hp * 0.13))
+                        else:
+                            ax = _clamp(vx + self.rng.uniform(-160.0, 160.0), 150.0, 810.0)
+                            p.reset("Crosslower", ax, self.rng.uniform(345.0, 440.0))
+                            p.hp = p.max_hp * self.rng.uniform(0.82, 1.0)
+                            p.in_combat = True; p.time_since_combat = 0.0
+                        p.touched_mid = True
+                    else:
+                        ex = _clamp(vx + self.rng.uniform(-90.0, 90.0), 140.0, 820.0)
+                        ey = _clamp(vy + self.rng.uniform(-25.0, 25.0), 315.0, 445.0)
+                        p.reset("Crosslower", ex, ey)
+                        p.hp = p.max_hp * self.rng.uniform(0.75, 1.0)
+                        p.in_combat = True; p.time_since_combat = 0.0
+                        p.touched_mid = True
             else:
-                # Mid Brawl (50/50 left-right symmetric; 50% asymmetric HP + Thin Air for execute-vs-dodge reps!)
+                # Mid Brawl (50/50 left-right symmetric; 55% asymmetric HP + Thin Air for execute-vs-dodge reps!)
                 swap_lr = self.rng.random() < 0.5
                 asym = (not self.is_1v1_episode) and (self.rng.random() < 0.55)
                 for p in self.players:
@@ -1019,6 +1102,12 @@ class BludrutTeamEnv:
         else:
             sz_dx, sz_dy, sz_hops = 0.0, 0.0, 0.0
 
+        # v6 Pile-Up Focus Pressure Sensors [50..51] (1:1 live observable from AQW %ct% packets!)
+        recent_atks = {cid for ts, cid, _ in me.incoming_hits if self.match_time - ts <= 2.0}
+        recent_dmg_15 = sum(dmg for ts, _, dmg in me.incoming_hits if self.match_time - ts <= 1.5)
+        pileup_attackers_norm = _clamp(len(recent_atks) / 2.0, 0.0, 1.0)
+        recent_dmg_taken_frac = _clamp(recent_dmg_15 / max(1.0, 0.35 * me.max_hp), 0.0, 1.0)
+
         return [
             me.hp / me.max_hp,
             me.mp / me.max_mp,
@@ -1049,6 +1138,8 @@ class BludrutTeamEnv:
             ally_respawn_frac,
             enemy_respawn_frac,
             alive_diff,
+            pileup_attackers_norm,
+            recent_dmg_taken_frac,
         ]
 
     def _extract_entity_features(self, me: TeamEntity, other: TeamEntity) -> List[float]:
@@ -1247,7 +1338,13 @@ class BludrutTeamEnv:
         aa_skill = me.profile.skills.get(1)
         if aa_skill is not None:
             for ti, ent in enumerate(targets):
-                if ent.team != me.team and ent.is_active_in_match and ent.is_alive and skill_in_range(me, ent, aa_skill):
+                if (
+                    ent.team != me.team
+                    and ent.is_active_in_match
+                    and ent.is_alive
+                    and me.target_reacq_lock.get(ent.ent_id, 0.0) <= 0.0
+                    and skill_in_range(me, ent, aa_skill)
+                ):
                     t_mask[0, ti] = True
         if not t_mask[0].any():
             t_mask[0, 0] = True
@@ -1275,7 +1372,13 @@ class BludrutTeamEnv:
                     c_mask[act_i] = True
             else:
                 for ti, ent in enumerate(targets):
-                    if ent.team != me.team and ent.is_active_in_match and ent.is_alive and skill_in_range(me, ent, skill):
+                    if (
+                        ent.team != me.team
+                        and ent.is_active_in_match
+                        and ent.is_alive
+                        and me.target_reacq_lock.get(ent.ent_id, 0.0) <= 0.0
+                        and skill_in_range(me, ent, skill)
+                    ):
                         t_mask[act_i, ti] = True
                 if t_mask[act_i].any():
                     c_mask[act_i] = True
@@ -1591,6 +1694,19 @@ class BludrutTeamEnv:
         ent.time_since_combat += self.DT
         ent.in_combat = ent.time_since_combat < 10.0
 
+        # v6 Tick human target-reacquisition locks, prune 2s incoming pile-up hit window & 10s tactical disengage timer
+        if ent.target_reacq_lock:
+            ent.target_reacq_lock = {k: v - self.DT for k, v in ent.target_reacq_lock.items() if v - self.DT > 1e-4}
+        if ent.incoming_hits:
+            ent.incoming_hits = [h for h in ent.incoming_hits if self.match_time - h[0] <= 2.0]
+        if ent.tactical_hop_origin:
+            ent.tactical_hop_timer += self.DT
+            if ent.tactical_hop_timer >= 10.0:
+                if ent.cell in ("Captain0", "Captain1", "Crossupper", "Resource0A", "Resource1A", "Resource0B", "Resource1B"):
+                    ent.entered_deadend_cell = ent.cell
+                ent.tactical_hop_origin = ""
+                ent.tactical_hop_timer = 0.0
+
         if is_regen_tick and ent.is_player:
             if ent.in_combat:
                 ent.sp = RegenerationEngine.process_in_combat_sp_regen(ent.sp, ent.max_sp)
@@ -1707,12 +1823,31 @@ class BludrutTeamEnv:
             if door.target_cell == "Enter1" and ent.team != 1:
                 continue
             if _intersects_door(ent.x, ent.y, next_x, next_y, door):
+                prev_cell = ent.cell
+                had_enemy_in_prev = any(
+                    e.is_active_in_match and e.is_alive and e.team != ent.team and e.cell == prev_cell
+                    for e in self.players
+                )
+                deadend_cells = ("Captain0", "Captain1", "Crossupper", "Resource0A", "Resource1A", "Resource0B", "Resource1B")
                 if door.target_cell in ("Enter0", "Enter1"):
                     if not ent.can_enter_sz:
                         ent.illegal_sz_entered = True
-                elif door.target_cell in ("Captain0", "Captain1", "Crossupper", "Resource0A", "Resource1A", "Resource0B", "Resource1B"):
+                    ent.tactical_hop_origin = ""
+                    ent.tactical_hop_timer = 0.0
+                elif had_enemy_in_prev:
+                    # Generalized Tactical Disengage (<10s) from active battle to ANY adjacent room (incl. Crossupper!):
+                    # Exempt from instant deadend fine unless staying in a deadend room >= 10.0s!
+                    ent.tactical_hop_origin = prev_cell
+                    ent.tactical_hop_timer = 0.0
+                    ent.recent_hop_timestamps = [t for t in ent.recent_hop_timestamps if self.match_time - t <= 8.0] + [self.match_time]
+                elif ent.tactical_hop_origin and door.target_cell == ent.tactical_hop_origin and ent.tactical_hop_timer < 10.0:
+                    # Completed tactical hop-and-rehop within <10s! Clear hop state & suppress +1.50 r_nav farming.
+                    ent.tactical_hop_origin = ""
+                    ent.tactical_hop_timer = 0.0
+                    ent.tactical_hop_reentered_this_step = True
+                elif door.target_cell in deadend_cells and not ent.tactical_hop_origin:
                     ent.entered_deadend_cell = door.target_cell
-                prev_cell = ent.cell
+
                 ent.cell = door.target_cell
                 ent.x = door.spawn_x
                 ent.y = door.spawn_y
@@ -1723,6 +1858,36 @@ class BludrutTeamEnv:
                 if prev_cell in ("Enter0", "Enter1") and ent.cell not in ("Enter0", "Enter1"):
                     ent.can_enter_sz = False
                     ent.sz_reset_pending = False
+
+                # Real AQW Classic Target-Drop on cell departure + Human Re-Acquisition Delay upon entering enemy room!
+                enemies_in_dest = []
+                for opp in self.players:
+                    if opp.is_active_in_match and opp.team != ent.team:
+                        if opp.auto_target_id == ent.ent_id:
+                            opp.auto_target_id = ""
+                        if opp.is_alive and opp.cell == ent.cell:
+                            enemies_in_dest.append(opp)
+                if enemies_in_dest:
+                    if ent.tactical_hop_origin and ent.cell != ent.tactical_hop_origin:
+                        ent.tactical_hop_origin = ""
+                        ent.tactical_hop_timer = 0.0
+                    recent_hops = sum(1 for t in ent.recent_hop_timestamps if self.match_time - t <= 8.0)
+                    has_ally_here = any(
+                        a.is_active_in_match and a.is_alive and a.team == ent.team and a.ent_id != ent.ent_id and a.cell == ent.cell
+                        for a in self.players
+                    )
+                    if self.is_1v1_episode:
+                        base_delay = 0.35
+                    elif has_ally_here:
+                        # 2v2/3v3 crowded fight: clicking a newly re-hopped player takes humans 0.8-1.3s!
+                        base_delay = self.rng.uniform(0.80, 1.30)
+                    else:
+                        base_delay = self.rng.uniform(0.55, 0.90)
+                    # Diminishing return if spamming door-flicks repeatedly within 8s (humans pre-aim the pad!)
+                    eff_delay = base_delay / max(1.0, float(recent_hops))
+                    for opp in enemies_in_dest:
+                        opp.target_reacq_lock[ent.ent_id] = max(opp.target_reacq_lock.get(ent.ent_id, 0.0), eff_delay)
+
                 for m_id, tgt_ent in list(self.npc_aggro.items()):
                     if tgt_ent is ent:
                         self.npc_aggro[m_id] = None
@@ -1751,6 +1916,8 @@ class BludrutTeamEnv:
         actual_hp_dmg = min(tgt.hp, dmg)
         tgt.hp = max(0.0, tgt.hp - dmg)
         tgt.step_dmg_taken += actual_hp_dmg
+        if atk is not None and atk.is_player and atk.team != tgt.team and actual_hp_dmg > 0.0:
+            tgt.incoming_hits.append((self.match_time, atk.ent_id, actual_hp_dmg))
         tgt.time_since_combat = 0.0
         tgt.in_combat = True
 
@@ -1829,16 +1996,35 @@ class BludrutTeamEnv:
         targets = self.get_target_list(atk)
         if 0 <= preferred_tgt_idx < len(targets):
             pref = targets[preferred_tgt_idx]
-            if pref.team != atk.team and pref.is_active_in_match and pref.is_alive and skill_in_range(atk, pref, aa):
+            if (
+                pref.team != atk.team
+                and pref.is_active_in_match
+                and pref.is_alive
+                and atk.target_reacq_lock.get(pref.ent_id, 0.0) <= 0.0
+                and skill_in_range(atk, pref, aa)
+            ):
                 atk.auto_target_id = pref.ent_id
                 return pref
         # Otherwise stick to previous auto target or pick nearest enemy in range
         prev = self.player_by_id.get(atk.auto_target_id)
-        if prev and prev.team != atk.team and prev.is_active_in_match and prev.is_alive and skill_in_range(atk, prev, aa):
+        if (
+            prev
+            and prev.team != atk.team
+            and prev.is_active_in_match
+            and prev.is_alive
+            and atk.target_reacq_lock.get(prev.ent_id, 0.0) <= 0.0
+            and skill_in_range(atk, prev, aa)
+        ):
             return prev
         in_rng = [
             e for e in self.players
-            if e.team != atk.team and e.is_active_in_match and e.is_alive and skill_in_range(atk, e, aa)
+            if (
+                e.team != atk.team
+                and e.is_active_in_match
+                and e.is_alive
+                and atk.target_reacq_lock.get(e.ent_id, 0.0) <= 0.0
+                and skill_in_range(atk, e, aa)
+            )
         ]
         if not in_rng:
             return None
@@ -1960,7 +2146,13 @@ class BludrutTeamEnv:
             return
 
         # --- HOSTILE ATTACK / DEBUFF ("h") --- (Taunt has no effect in AQW PvP)
-        if primary_tgt.team == atk.team or not primary_tgt.is_active_in_match or not primary_tgt.is_alive or not skill_in_range(atk, primary_tgt, skill):
+        if (
+            primary_tgt.team == atk.team
+            or not primary_tgt.is_active_in_match
+            or not primary_tgt.is_alive
+            or atk.target_reacq_lock.get(primary_tgt.ent_id, 0.0) > 0.0
+            or not skill_in_range(atk, primary_tgt, skill)
+        ):
             return
 
         # Gather AoE hostile targets (primary first, then nearest secondary enemies in range)
@@ -2314,7 +2506,7 @@ class BludrutTeamEnv:
                         cur_a_dist = math.hypot(adx * FLOOR_WIDTH, ady * FLOOR_HEIGHT)
                         r_nav += 0.010 * _clamp(prev_ally_door_dist - cur_a_dist, -60.0, 60.0)
             elif nearest_e is not None and (not is_front_waiting) and (not is_ooc_heal) and (not holding_mid):
-                if me.cell != prev_cell and prev_opp_hops > 0:
+                if me.cell != prev_cell and prev_opp_hops > 0 and (not me.tactical_hop_reentered_this_step):
                     new_hops = CELL_GRAPH_DIST.get((me.cell, prev_opp_goal), 9)
                     if new_hops < prev_opp_hops:
                         r_nav += 1.50

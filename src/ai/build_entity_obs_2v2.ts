@@ -1,5 +1,5 @@
 // src/ai/build_entity_obs_2v2.ts
-// 1:1 parity with sim/bludrut_team_env.py v5 (SELF_OBS_DIM=50, ENT_OBS_DIM=36, 3 slots = 158 dims for Unified 1v1+2v2).
+// 1:1 parity with sim/bludrut_team_env.py v6 (SELF_OBS_DIM=52, ENT_OBS_DIM=36, 3 slots = 160 dims for Unified 1v1+2v2).
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
 import {
   SCREEN_INDICES,
@@ -12,10 +12,10 @@ import {
   type DoorTriggerArea,
 } from "../config/constants";
 
-export const TEAM_SELF_OBS_DIM = 50;
+export const TEAM_SELF_OBS_DIM = 52;
 export const TEAM_ENT_OBS_DIM = 36;
 export const TEAM_NUM_SLOTS_2V2 = 3; // [Ally0, Enemy0, Enemy1]
-export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 158
+export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 160
 
 const FLOOR_WIDTH = 895.0;
 const FLOOR_HEIGHT = 245.0;
@@ -372,6 +372,9 @@ export function buildTeamEntityObservation2v2(
   obs[47] = allyRespawnFrac;
   obs[48] = enemyRespawnFrac;
   obs[49] = aliveDiff;
+  const [pileupAttackersNorm, recentDmgTakenFrac] = tracker.getSelfPileupMetrics(self.maxHp > 0 ? self.maxHp : 8455);
+  obs[50] = pileupAttackersNorm;
+  obs[51] = recentDmgTakenFrac;
 
   // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (36 dims each)
   for (let si = 0; si < TEAM_NUM_SLOTS_2V2; si++) {

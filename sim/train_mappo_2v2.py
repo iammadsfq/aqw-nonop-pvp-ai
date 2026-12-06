@@ -676,16 +676,18 @@ def select_sparring_team_action(
         elif _try_cast(2, focus_idx):
             pass
 
-    # Higher-Order Safezone Reset by TacticalMacro / ReactiveCounter:
-    # Sprint back to Safezone when legally allowed & critical HP (or 1v2), forcing our RL bot to chase or reset too!
+    # Higher-Order Safezone Reset & Human-Like Tactical Disengage / Fleeing Weak Targets:
+    # 1. Sprint back to Safezone when legally allowed & critical HP (now across 4/5 archetypes so RL trains chasing fleeing B!).
+    # 2. Tactical Hop-Rehop (<10s) to nearest door when pile-up focused by 2 enemies in Mid!
     my_sz = "Enter0" if me.team == 0 else "Enter1"
     one_hit_enemy = bool(same_room_enemies) and (focus_enemy.hp < 0.22 * focus_enemy.max_hp)
     in_1v2 = (not env.is_1v1_episode) and (len(allies) == 1)
+    flee_thresh = 0.48 if archetype in ("ReactiveCounter", "TacticalMacro") else 0.30
     if (
-        archetype in ("ReactiveCounter", "TacticalMacro")
+        archetype in ("ReactiveCounter", "TacticalMacro", "KiteAndPoke", "ProtectSupport")
         and me.can_enter_sz
         and me.cell != my_sz
-        and (me.hp < 0.48 * me.max_hp or (in_1v2 and me.hp < 0.80 * me.max_hp))
+        and (me.hp < flee_thresh * me.max_hp or (in_1v2 and me.hp < 0.80 * me.max_hp))
         and (not one_hit_enemy)
     ):
         sz_door = env._best_door_to_goal(me, my_sz)
@@ -694,6 +696,25 @@ def select_sparring_team_action(
             tx, ty = _vec_to_dir_dist(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT)
             mv = 2 if (m_mask[2] and math.hypot(dx_n * FLOOR_WIDTH, dy_n * FLOOR_HEIGHT) > 130.0) else 1
             return TeamActionSpec(combat_act, target_act, mv, tx, ty)
+
+    # Tactical Pile-Up Hop-Out by TacticalMacro / ReactiveCounter when focused by 2+ enemies in Mid!
+    if (
+        archetype in ("TacticalMacro", "ReactiveCounter")
+        and (not env.is_1v1_episode)
+        and (not (env.arena_colosseum and not env.colosseum_doors))
+        and me.cell == "Crosslower"
+        and len(same_room_enemies) >= 2
+        and len(allies) >= 2
+        and me.hp < 0.52 * me.max_hp
+        and (not one_hit_enemy)
+    ):
+        recent_atks = {cid for ts, cid, _ in me.incoming_hits if env.match_time - ts <= 2.0}
+        if len(recent_atks) >= 2:
+            ndx, ndy = env._nearest_door_vec(me)
+            if abs(ndx) > 1e-4 or abs(ndy) > 1e-4:
+                tx, ty = _vec_to_dir_dist(ndx * FLOOR_WIDTH, ndy * FLOOR_HEIGHT)
+                mv = 2 if (m_mask[2] and math.hypot(ndx * FLOOR_WIDTH, ndy * FLOOR_HEIGHT) > 110.0) else 1
+                return TeamActionSpec(combat_act, target_act, mv, tx, ty)
 
     if me.cell != focus_enemy.cell:
         other_allies = [a for a in allies if a.ent_id != me.ent_id]
@@ -1109,9 +1130,9 @@ def load_warmstart_compatible(policy: nn.Module, sd: Dict[str, torch.Tensor], co
             with torch.no_grad():
                 merged[:, src_t.shape[1]:].zero_()
                 merged[:, :src_t.shape[1]] = src_t
-                # Exact door-subspace residual transfer to gated sz_door_delta [44:46]:
-                # 0.0 perturbation when can_enter_sz=False, exact algebraic cancellation of avg(mid,opp) -> pure sz_door when low HP!
-                if copy_sz_doors and k == "self_encoder.0.weight" and target_t.shape[1] >= 46 and src_t.shape[1] >= 21:
+                # Exact door-subspace residual transfer to gated sz_door_delta [44:46] ONLY when upgrading from v4 (dim < 46)!
+                # When upgrading v5 (50) -> v6 (52), preserve v5's trained [44:46] verbatim and zero-pad ONLY [50:52]!
+                if copy_sz_doors and k == "self_encoder.0.weight" and target_t.shape[1] >= 46 and 21 <= src_t.shape[1] < 46:
                     merged[:, 44:46] = 1.0 * (src_t[:, 17:19] + src_t[:, 19:21])
             new_sd[k] = merged
             expanded.append(f"{k}:{tuple(src_t.shape)}->{tuple(target_t.shape)}")
@@ -1287,7 +1308,11 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
     obs_envs: List[List[np.ndarray]] = []
     cobs_envs: List[List[np.ndarray]] = []
 
+    n_colo_mix = int(round(args.num_envs * args.colosseum_mix)) if (not args.arena_colosseum and args.colosseum_mix > 0.0) else 0
+    if n_colo_mix > 0:
+        print(f"[✓] Mixed-Stage Rollout active: {args.num_envs - n_colo_mix} Full-Map envs + {n_colo_mix} Pure Colosseum 2v2 envs")
     for ei in range(args.num_envs):
+        is_colo_env = args.arena_colosseum or (ei >= args.num_envs - n_colo_mix)
         env = BludrutTeamEnv(
             team_size=team_size,
             blue_classes=blue_fixed,
@@ -1295,9 +1320,9 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
             randomize_comps=(blue_fixed is None),
             seed=args.seed + ei * 17,
             target_kills=args.target_kills,
-            arena_colosseum=args.arena_colosseum,
-            colosseum_doors=args.colosseum_doors,
-            prob_1v1=args.prob_1v1,
+            arena_colosseum=is_colo_env,
+            colosseum_doors=args.colosseum_doors if args.arena_colosseum else False,
+            prob_1v1=0.0 if (not args.arena_colosseum and is_colo_env) else args.prob_1v1,
             weapon_rng_mode=args.weapon_rng,
         )
         o, co = env.reset()
@@ -1765,6 +1790,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--league-anchor", type=str, default="")
     p.add_argument("--league-anchor-prob", type=float, default=0.0)
     p.add_argument("--critic-warmup", type=int, default=0)
+    p.add_argument("--colosseum-mix", type=float, default=0.0)
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--soften-combat-head", type=float, default=1.0)
