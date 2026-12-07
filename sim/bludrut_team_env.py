@@ -120,7 +120,7 @@ MAX_DISP_PX = 300.0
 SIM_TIMESTEP = 0.10
 DEFAULT_MAX_MATCH_TIME = 1200.0
 
-SELF_OBS_DIM = 52
+SELF_OBS_DIM = 57
 ENT_OBS_DIM = 38
 VEL_NORM_PX_S = 480.0
 PRIV_PER_SLOT_DIM = 5   # 4 CDs + SP
@@ -242,6 +242,7 @@ class TeamEntity:
     hit_solid_wall: bool = False
     scraped_boundary: bool = False
     used_sprint: bool = False
+    sprint_active: bool = False
     sprint_rem: float = 0.0
     respawn_timer: float = 0.0
     is_resting: bool = False
@@ -395,6 +396,7 @@ class TeamEntity:
         self.hit_solid_wall = False
         self.scraped_boundary = False
         self.used_sprint = False
+        self.sprint_active = False
         self.sprint_rem = 0.0
         self.is_resting = False
         self.same_room_out_rng_sec = 0.0
@@ -580,7 +582,12 @@ class BludrutTeamEnv:
 
     def _sample_comp(self) -> List[str]:
         if self.team_size == 2:
-            c = list(self.rng.choice(COMP_POOL_2V2))
+            # v6.3: boost matchups containing Classic Defender or Classic Dragonlord (1.4x for 1, 1.8x for both)
+            weights = []
+            for comp in COMP_POOL_2V2:
+                n_hard = int("Classic Defender" in comp) + int("Classic Dragonlord" in comp)
+                weights.append(1.8 if n_hard == 2 else (1.4 if n_hard == 1 else 1.0))
+            c = list(self.rng.choices(COMP_POOL_2V2, weights=weights, k=1)[0])
             if self.rng.random() < 0.5:
                 c.reverse()
             return c
@@ -925,6 +932,18 @@ class BludrutTeamEnv:
                         opp.in_combat = True; opp.time_since_combat = 0.0
                         opp.touched_mid = True
                         opp.auto_target_id = victim_ent.ent_id
+                    # v6.3: If an enemy is Classic Ninja, 75% chance victim is afflicted by Shadowblade (-100% hit)!
+                    enemy_ninja = next((o for o in opp_ents if o.role_name == "Classic Ninja"), None)
+                    if enemy_ninja is not None and self.rng.random() < 0.75:
+                        victim_ent.active_auras["Shadowblade"] = TeamAura(
+                            name="Shadowblade", duration_rem=self.rng.uniform(3.5, 5.8),
+                            effects={"thi": -1.0}, source_id=enemy_ninja.ent_id,
+                        )
+                        if victim_ent.role_name == "Battle Warrior" and self.rng.random() < 0.35:
+                            victim_ent.active_auras["Prepared Strike"] = TeamAura(
+                                name="Prepared Strike", duration_rem=4.5, crit_charges=2,
+                                effects={}, source_id=victim_ent.ent_id,
+                            )
             else:
                 # Real-Physics Mid Brawl (24% share — replaces fake-physics Colosseum mix with zero physics conflict!)
                 swap_lr = self.rng.random() < 0.5
@@ -944,6 +963,31 @@ class BludrutTeamEnv:
                                 name="Thin Air", duration_rem=24.0, stacks=self.rng.randint(2, 6), max_stacks=6,
                                 effects={"tdo": 0.05, "tha": 0.05}, source_id=p.ent_id,
                             )
+                # v6.3: In-distribution Shadowblade exposure in both 1v1 & 2v2 mid brawls (when Classic Ninja is present)
+                for team_id in (0, 1):
+                    ninjas = [
+                        p for p in self.players
+                        if p.team == team_id and p.role_name == "Classic Ninja"
+                        and (not self.is_1v1_episode or p.slot_in_team == 0)
+                    ]
+                    if ninjas and self.rng.random() < 0.30:
+                        opps = [
+                            p for p in self.players
+                            if p.team != team_id and (not self.is_1v1_episode or p.slot_in_team == 0)
+                        ]
+                        if opps:
+                            v = self.rng.choice(opps)
+                            v.in_combat = True
+                            v.time_since_combat = 0.0
+                            v.active_auras["Shadowblade"] = TeamAura(
+                                name="Shadowblade", duration_rem=self.rng.uniform(3.0, 5.8),
+                                effects={"thi": -1.0}, source_id=ninjas[0].ent_id,
+                            )
+                            if v.role_name == "Battle Warrior" and self.rng.random() < 0.35:
+                                v.active_auras["Prepared Strike"] = TeamAura(
+                                    name="Prepared Strike", duration_rem=4.5, crit_charges=2,
+                                    effects={}, source_id=v.ent_id,
+                                )
 
         # In 1v1 episodes, deactivate slot 1 on both teams so obs slots [Ally0, Enemy1] are cleanly masked out!
         if self.is_1v1_episode:
@@ -1124,12 +1168,21 @@ class BludrutTeamEnv:
         alive_diff = _clamp((my_alive_cnt - opp_alive_cnt) / 2.0, -1.0, 1.0)
 
         my_sz = "Enter0" if me.team == 0 else "Enter1"
+        my_side = "0" if me.team == 0 else "1"
+        on_own_retreat_lane = me.cell in (f"Morale{my_side}A", f"Morale{my_side}B", f"Morale{my_side}C")
+        on_deep_retreat_lane = me.cell in (f"Morale{my_side}B", f"Morale{my_side}C")
         hp_frac_self = me.hp / max(1.0, me.max_hp)
         if me.can_enter_sz and me.cell != my_sz:
             sz_gate = max(
                 _clamp((0.65 - hp_frac_self) / 0.40, 0.0, 1.0),
                 0.85 if alive_diff < 0.0 else 0.0,
             )
+            # v6.3 Hysteresis (1:1 TS): keep sz_gate alive on own retreat lane (Morale*A/B/C) even when OOC regen
+            # lifts HP from 45% -> 68% mid-retreat, preventing halfway drop-offs before entering Enter0/1!
+            if on_own_retreat_lane and hp_frac_self < 0.80:
+                sz_gate = max(sz_gate, _clamp((0.82 - hp_frac_self) / 0.35, 0.0, 1.0))
+                if on_deep_retreat_lane and hp_frac_self < 0.78:
+                    sz_gate = max(sz_gate, 0.75)
             if sz_gate > 0.0:
                 sz_door = self._best_door_to_goal(me, my_sz)
                 raw_sz_dx, raw_sz_dy = self._door_rel_vec(me, sz_door) if sz_door else (0.0, 0.0)
@@ -1148,6 +1201,18 @@ class BludrutTeamEnv:
         recent_dmg_15 = sum(dmg for ts, _, dmg in me.incoming_hits if self.match_time - ts <= 1.5)
         pileup_attackers_norm = _clamp(len(recent_atks) / 2.0, 0.0, 1.0)
         recent_dmg_taken_frac = _clamp(recent_dmg_15 / max(1.0, 0.35 * me.max_hp), 0.0, 1.0)
+
+        # v6.3 Full Self Combat-Status Sensors [52..56] (1:1 live observable from AQW %stu% + %ct% auras!)
+        self_hit_chance = _clamp(0.90 + me.hit_rate, 0.0, 1.0)
+        sb_aura = me.active_auras.get("Shadowblade")
+        self_shadowblade_rem = (
+            _clamp(sb_aura.duration_rem / 6.0, 0.0, 1.0)
+            if (sb_aura is not None and sb_aura.duration_rem > 0.0)
+            else 0.0
+        )
+        self_dodge_rate = _clamp(me.dodge_rate, 0.0, 0.86)
+        self_has_dot = 1.0 if any(a.duration_rem > 0.0 and a.dot_per_2s > 0.0 for a in me.active_auras.values()) else 0.0
+        self_haste_norm = _clamp(me.cdr / 0.50, 0.0, 1.0)
 
         return [
             me.hp / me.max_hp,
@@ -1181,6 +1246,11 @@ class BludrutTeamEnv:
             alive_diff,
             pileup_attackers_norm,
             recent_dmg_taken_frac,
+            self_hit_chance,
+            self_shadowblade_rem,
+            self_dodge_rate,
+            self_has_dot,
+            self_haste_norm,
         ]
 
     def _extract_entity_features(self, me: TeamEntity, other: TeamEntity) -> List[float]:
@@ -1378,7 +1448,7 @@ class BludrutTeamEnv:
             return c_mask, t_mask, m_mask
 
         m_mask[1] = True
-        if me.sp >= SP_SPRINT_COST or me.sprint_rem > 0.0:
+        if me.sp >= SP_SPRINT_COST:
             m_mask[2] = True
 
         targets = self.get_target_list(me)
@@ -1686,6 +1756,7 @@ class BludrutTeamEnv:
         if not ent.is_active_in_match:
             return
         if not ent.is_alive:
+            ent.sprint_active = False
             ent.sprint_rem = 0.0
             ent.respawn_timer = max(0.0, ent.respawn_timer - self.DT)
             if ent.respawn_timer <= 1e-4:
@@ -1706,6 +1777,8 @@ class BludrutTeamEnv:
 
         ent.gcd_rem = max(0.0, ent.gcd_rem - self.DT)
         ent.sprint_rem = max(0.0, ent.sprint_rem - self.DT)
+        if ent.sprint_rem <= 1e-4:
+            ent.sprint_active = False
         for i in range(len(ent.cooldowns)):
             ent.cooldowns[i] = max(0.0, ent.cooldowns[i] - self.DT)
 
@@ -1783,6 +1856,7 @@ class BludrutTeamEnv:
 
         if ent.cell == sz_cell and ent.is_alive and ent.hp < ent.max_hp:
             ent.is_resting = True
+            ent.sprint_active = False
             ent.sprint_rem = 0.0
             ent.is_moving = False
             ent.move_speed = 0.0
@@ -1800,12 +1874,15 @@ class BludrutTeamEnv:
         ent.is_resting = False
 
         if not ent.is_alive:
+            ent.sprint_active = False
+            ent.sprint_rem = 0.0
             ent.is_moving = False
             ent.move_speed = 0.0
             return
 
         if not ent.is_stunned:
             if act.move_type == 0:
+                ent.sprint_active = False
                 ent.sprint_rem = 0.0
                 ent.is_moving = False
                 ent.move_speed = 0.0
@@ -1826,26 +1903,57 @@ class BludrutTeamEnv:
                     ent.scraped_boundary = True
             target_x = _clamp(ent.x + act.target_dx * MAX_DISP_PX, FLOOR_X_MIN, FLOOR_X_MAX)
             target_y = _clamp(ent.y + act.target_dy * MAX_DISP_PX, FLOOR_Y_MIN, FLOOR_Y_MAX)
-            if math.hypot(target_x - ent.x, target_y - ent.y) < 1e-4:
-                ent.is_moving = False
-                ent.move_speed = 0.0
-                return
-            speed = BASE_SPEED_PX
-            if act.move_type == 2:
-                if ent.sprint_rem > 0.0:
-                    speed *= SPRINT_MULT
-                    ent.used_sprint = True
-                elif ent.sp >= SP_SPRINT_COST:
+            req_dx = target_x - ent.x
+            req_dy = target_y - ent.y
+            req_dist = math.hypot(req_dx, req_dy)
+
+            # v6.3 1:1 AQW Flash Committed-Dash Sprint Physics (mirrors live main_2v2.ts / main_1v1.ts!):
+            # 1x Sprint (50 SP) commits a speed=24 dash to (dest_x, dest_y). While moving roughly same direction
+            # (cos_sim > 0.35), avatar rides the dash all the way to dest WITHOUT paying SP again or extending dest;
+            # upon arriving at dest, hitting a wall/door, STAND, or turning sharply (cos_sim <= 0.35), sprint ENDS!
+            riding_sprint = False
+            if ent.sprint_active and ent.is_moving and ent.sprint_rem > 0.0:
+                rem_dx = ent.dest_x - ent.x
+                rem_dy = ent.dest_y - ent.y
+                rem_dist = math.hypot(rem_dx, rem_dy)
+                if rem_dist > 1e-4:
+                    cos_sim = (
+                        (req_dx * rem_dx + req_dy * rem_dy) / (req_dist * rem_dist)
+                        if req_dist > 1e-4
+                        else 1.0
+                    )
+                    if cos_sim > 0.35:
+                        riding_sprint = True
+                        ent.move_speed = BASE_SPEED_PX * SPRINT_MULT
+                        ent.used_sprint = True
+                    else:
+                        ent.sprint_active = False
+                        ent.sprint_rem = 0.0
+                else:
+                    ent.sprint_active = False
+                    ent.sprint_rem = 0.0
+
+            if not riding_sprint:
+                if req_dist < 1e-4:
+                    ent.sprint_active = False
+                    ent.sprint_rem = 0.0
+                    ent.is_moving = False
+                    ent.move_speed = 0.0
+                    return
+                speed = BASE_SPEED_PX
+                if act.move_type == 2 and ent.sp >= SP_SPRINT_COST:
                     ent.sp -= SP_SPRINT_COST
-                    ent.sprint_rem = 1.0
+                    ent.sprint_active = True
+                    ent.sprint_rem = 1.2
                     speed *= SPRINT_MULT
                     ent.used_sprint = True
                     ent.step_sprint_started = True
-            elif ent.sprint_rem > 0.0:
-                speed *= SPRINT_MULT
-            ent.dest_x, ent.dest_y = target_x, target_y
-            ent.move_speed = speed
-            ent.is_moving = True
+                else:
+                    ent.sprint_active = False
+                    ent.sprint_rem = 0.0
+                ent.dest_x, ent.dest_y = target_x, target_y
+                ent.move_speed = speed
+                ent.is_moving = True
         else:
             if not ent.is_moving or ent.move_speed <= 0.0:
                 return
@@ -1854,6 +1962,8 @@ class BludrutTeamEnv:
         dy = ent.dest_y - ent.y
         dist = math.hypot(dx, dy)
         if dist < 1e-4:
+            ent.sprint_active = False
+            ent.sprint_rem = 0.0
             ent.is_moving = False
             ent.move_speed = 0.0
             return
@@ -1866,6 +1976,8 @@ class BludrutTeamEnv:
         if not point_in_solid(ent.cell, ent.x, ent.y):
             if seg_hits_solid(ent.cell, ent.x, ent.y, next_x, next_y):
                 ent.hit_solid_wall = True
+                ent.sprint_active = False
+                ent.sprint_rem = 0.0
                 ent.is_moving = False
                 ent.move_speed = 0.0
                 ent.dest_x, ent.dest_y = ent.x, ent.y
@@ -1920,6 +2032,7 @@ class BludrutTeamEnv:
                 ent.dest_x, ent.dest_y = ent.x, ent.y
                 ent.move_speed = 0.0
                 ent.is_moving = False
+                ent.sprint_active = False
                 ent.sprint_rem = 0.0
                 if prev_cell in ("Enter0", "Enter1") and ent.cell not in ("Enter0", "Enter1"):
                     ent.can_enter_sz = False
@@ -1954,7 +2067,7 @@ class BludrutTeamEnv:
                         for a in self.players
                     )
                     if self.is_1v1_episode:
-                        base_delay = 0.35
+                        base_delay = 0.10
                     elif has_ally_here:
                         # 2v2/3v3 crowded fight: clicking a newly re-hopped player takes humans 0.8-1.3s!
                         base_delay = self.rng.uniform(0.80, 1.30)
@@ -1976,6 +2089,8 @@ class BludrutTeamEnv:
         if dist <= ent.move_speed + 1e-4:
             ent.is_moving = False
             ent.move_speed = 0.0
+            ent.sprint_active = False
+            ent.sprint_rem = 0.0
 
     # --------------------------------------------------------------------------
     # MULTI-CLASS COMBAT ENGINE (ALL 6 VERIFIED NON-OP CLASSES)
@@ -2274,6 +2389,7 @@ class BludrutTeamEnv:
             prep = atk.active_auras.get("Prepared Strike")
             ps_mult = 1.0
             if is_auto and ti_idx == 0 and prep and prep.duration_rem > 0.0 and prep.crit_charges > 0:
+                is_miss = False
                 is_dodge = False
                 is_crit = True
                 ps_mult = 1.15
@@ -2282,14 +2398,19 @@ class BludrutTeamEnv:
                     del atk.active_auras["Prepared Strike"]
             elif skill.force_hit:
                 # Battle Healer Heartbeat: unavoidable, cannot crit (verified in stable packets)
+                is_miss = False
                 is_dodge = False
                 is_crit = False if skill.dsrc == "cMPm" else (self.rng.random() < atk.crit_rate)
             else:
-                eff_dodge = _clamp(tgt.dodge_rate - atk.hit_rate, 0.0, 0.86)
-                is_dodge = self.rng.random() < eff_dodge
-                is_crit = (not is_dodge) and (self.rng.random() < atk.crit_rate)
+                # v6.3 Exact AQW 2-Roll Combat Engine (independent Miss check then Evasion check!):
+                # Check A (Miss): depends ONLY on attacker Hit Chance (base 0.90 + $thi; Shadowblade -1.0 -> ~0% hit!)
+                # Check B (Dodge): depends ONLY on defender Evasion ($tdo, clamped [0, 0.86]), independent of Hit Chance!
+                total_hit = _clamp(0.90 + atk.hit_rate, 0.0, 1.0)
+                is_miss = self.rng.random() >= total_hit
+                is_dodge = (not is_miss) and (self.rng.random() < _clamp(tgt.dodge_rate, 0.0, 0.86))
+                is_crit = (not is_miss) and (not is_dodge) and (self.rng.random() < atk.crit_rate)
 
-            if is_dodge:
+            if is_miss or is_dodge:
                 continue
 
             base_dmg = self._compute_base_damage(atk, skill, mp_before_cast)
@@ -2417,8 +2538,11 @@ class BludrutTeamEnv:
             ratio = 0.0
         # Zero zone penalty on own side when legally retreating to Safezone to reset critical HP / 1v2!
         ally_alive_now = self._active_alive_ally(me)
+        on_own_retreat_lane = cell in (f"Morale{my_side}A", f"Morale{my_side}B", f"Morale{my_side}C")
         want_sz_reset = me.can_enter_sz and (
-            me.hp < 0.65 * me.max_hp or (not self.is_1v1_episode and ally_alive_now is None)
+            me.hp < 0.65 * me.max_hp
+            or (not self.is_1v1_episode and ally_alive_now is None)
+            or (me.sz_reset_pending and on_own_retreat_lane and me.hp < 0.80 * me.max_hp)
         )
         if want_sz_reset and cell in (f"Enter{my_side}", f"Morale{my_side}C", f"Morale{my_side}B", f"Morale{my_side}A"):
             ratio = 0.0
@@ -2491,6 +2615,8 @@ class BludrutTeamEnv:
         # Determine legal low-HP / 1v2 Safezone retreat intent up front (shared cleanly between r_idle & r_nav!)
         nearest_e = self._nearest_alive_enemy(me)
         my_sz = "Enter0" if me.team == 0 else "Enter1"
+        my_side = "0" if me.team == 0 else "1"
+        on_own_retreat_lane = me.cell in (f"Morale{my_side}A", f"Morale{my_side}B", f"Morale{my_side}C")
         enemy_one_hit_here = (
             nearest_e is not None
             and me.cell == nearest_e.cell
@@ -2499,7 +2625,11 @@ class BludrutTeamEnv:
         want_sz_reset = (
             me.can_enter_sz
             and me.cell != my_sz
-            and (me.hp < 0.55 * me.max_hp or (not self.is_1v1_episode and ally is None))
+            and (
+                me.hp < 0.55 * me.max_hp
+                or (not self.is_1v1_episode and ally is None)
+                or (me.sz_reset_pending and on_own_retreat_lane and me.hp < 0.78 * me.max_hp)
+            )
             and (not enemy_one_hit_here)
         )
 

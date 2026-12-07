@@ -57,11 +57,15 @@ from sim.bludrut_team_env import (
     SP_SPRINT_COST,
     FLOOR_WIDTH,
     FLOOR_HEIGHT,
+    FLOOR_X_MIN,
+    FLOOR_X_MAX,
+    FLOOR_Y_MIN,
+    FLOOR_Y_MAX,
     get_obs_dims,
     skill_in_range,
 )
 from sim.combat.classes import COMP_POOL_2V2, LEGAL_2V2_CLASSES, NUM_CLASSES, resolve_class_name
-from sim.world.bludrut_map import CELL_GRAPH_DIST
+from sim.world.bludrut_map import CELL_GRAPH_DIST, ROOM_DOORS
 
 # ==============================================================================
 # 1. DISCRETE MOVEMENT TABLES (v4 CARTESIAN AUTOREGRESSIVE — 1:1 WITH TS RUNTIME)
@@ -109,14 +113,15 @@ def compute_jumpstart_move_target(
     env: BludrutTeamEnv, me: TeamEntity, m_mask: np.ndarray
 ) -> Tuple[bool, int, int, int]:
     """
-    Jump-Start RL Mini-Demo target ONLY for the 2 multi-step exploration barriers (annealed to 0.0 early):
-      1. Pile-Up Hop-Out Escape: >=2 enemy attackers in last 2s & HP < 56% & ally in Crosslower & near door (<=260px)
-      2. Chase Fleeing Weak B vs Healthy Bodyblocker A: enemy B < 30% HP fleeing (>160px or 1 hop away) while A > 55% HP in room
+    v6.3 Jump-Start RL Mini-Demo target ONLY for the 4 multi-step exploration barriers (annealed to 0.0 early):
+      1. Complete Legal SZ Retreat (1v1 & 2v2): can_enter_sz & (HP < 45% or 1v2 or already retreating on own lane < 78% HP)
+      2. Pile-Up Hop-Out Escape (2v2): >=2 attackers in last 2s & HP < 56% & ally in Crosslower & near door (<=260px)
+      3. Shadowblade Disengage (1v1 & 2v2): blinded by Shadowblade (>2.1s rem) WITHOUT Prepared Strike -> hop safe door or kite away!
+      4. Chase Fleeing Weak B vs Healthy Bodyblocker A (2v2): enemy B < 30% HP fleeing up to 2 hops away while A > 55% HP in room
     Never alters inference (pure end-to-end RL weights) and leaves combat_head/target_head 100% untouched.
     """
     if (
-        env.is_1v1_episode
-        or (env.arena_colosseum and not env.colosseum_doors)
+        (env.arena_colosseum and not env.colosseum_doors)
         or (not me.is_active_in_match)
         or (not me.is_alive)
         or me.is_stunned
@@ -126,16 +131,41 @@ def compute_jumpstart_move_target(
         return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
 
     enemies = [p for p in env.players if p.team != me.team and p.is_active_in_match and p.is_alive]
+    same_room_enemies = [e for e in enemies if e.cell == me.cell]
+    one_hit_here = any(e.hp < 0.22 * e.max_hp for e in same_room_enemies)
+    ally = env._active_alive_ally(me)
+
+    # Tactic 3: Complete Legal SZ Retreat (1v1 & 2v2, works even when all enemies are dead in post_kill_clear!)
+    my_sz = "Enter0" if me.team == 0 else "Enter1"
+    my_side = "0" if me.team == 0 else "1"
+    on_own_retreat_lane = me.cell in (f"Morale{my_side}A", f"Morale{my_side}B", f"Morale{my_side}C")
+    in_1v2_now = (not env.is_1v1_episode) and (ally is None)
+    if (
+        me.can_enter_sz
+        and me.cell != my_sz
+        and (not one_hit_here)
+        and (
+            me.hp < 0.45 * me.max_hp
+            or in_1v2_now
+            or (on_own_retreat_lane and me.hp < 0.78 * me.max_hp)
+        )
+    ):
+        sz_door = env._best_door_to_goal(me, my_sz)
+        if sz_door is not None:
+            sdx, sdy = env._door_rel_vec(me, sz_door)
+            dx_px, dy_px = sdx * FLOOR_WIDTH, sdy * FLOOR_HEIGHT
+            dist_px = math.hypot(dx_px, dy_px)
+            if dist_px > 1.0:
+                m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 150.0, m_mask)
+                return True, m_t, dx_t, dy_t
+
     if not enemies:
         return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
 
-    same_room_enemies = [e for e in enemies if e.cell == me.cell]
-    one_hit_here = any(e.hp < 0.22 * e.max_hp for e in same_room_enemies)
-
-    # Tactic 1: Pile-Up Hop-Out Escape via nearest door in Crosslower
-    ally = env._active_alive_ally(me)
+    # Tactic 1: Pile-Up Hop-Out Escape via nearest door in Crosslower (2v2 only)
     if (
-        me.cell == "Crosslower"
+        (not env.is_1v1_episode)
+        and me.cell == "Crosslower"
         and ally is not None
         and ally.cell == "Crosslower"
         and len(same_room_enemies) >= 2
@@ -148,11 +178,59 @@ def compute_jumpstart_move_target(
             dx_px, dy_px = ndx * FLOOR_WIDTH, ndy * FLOOR_HEIGHT
             dist_px = math.hypot(dx_px, dy_px)
             if 1.0 < dist_px <= 260.0:
-                m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 95.0, m_mask)
+                m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 120.0, m_mask)
                 return True, m_t, dx_t, dy_t
 
-    # Tactic 2: Chase Fleeing Critical Enemy B (<30% HP) past Healthy Bodyblocker A (>55% HP)
-    if me.hp > 0.45 * me.max_hp and len(enemies) >= 2:
+    # Tactic 4: Shadowblade Disengage (1v1 & 2v2) — disengage ONLY when blinded >2.1s AND NO Prepared Strike!
+    # If Warrior has Prepared Strike (guaranteed crit AAs!) or Shadowblade <= 2.1s left, do NOT disengage.
+    sb_aura = me.active_auras.get("Shadowblade")
+    has_ps = "Prepared Strike" in me.active_auras
+    if (
+        sb_aura is not None
+        and sb_aura.duration_rem > 2.1
+        and (not has_ps)
+        and (not one_hit_here)
+        and len(same_room_enemies) >= 1
+    ):
+        legal_esc_doors = [
+            d for d in ROOM_DOORS.get(me.cell, [])
+            if d.target_cell not in ("Captain0", "Captain1", "Resource0A", "Resource1A", "Resource0B", "Resource1B")
+            and (d.target_cell != "Enter0" or (me.team == 0 and me.can_enter_sz))
+            and (d.target_cell != "Enter1" or (me.team == 1 and me.can_enter_sz))
+        ]
+        best_esc_dx, best_esc_dy, best_esc_dist = 0.0, 0.0, float("inf")
+        for d in legal_esc_doors:
+            vx, vy = env._door_rel_vec(me, d, avoid_center_door=False)
+            dpx, dpy = vx * FLOOR_WIDTH, vy * FLOOR_HEIGHT
+            dd = math.hypot(dpx, dpy)
+            if dd < best_esc_dist:
+                best_esc_dist = dd
+                best_esc_dx, best_esc_dy = dpx, dpy
+        if 1.0 < best_esc_dist <= 260.0:
+            m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(best_esc_dx, best_esc_dy, best_esc_dist > 140.0, m_mask)
+            return True, m_t, dx_t, dy_t
+        # Too far from any legal escape door -> kite away from nearest enemy in room!
+        ne_here = min(same_room_enemies, key=lambda e: math.hypot(e.x - me.x, e.y - me.y))
+        kx = me.x - ne_here.x
+        ky = me.y - ne_here.y
+        if abs(kx) < 30.0:
+            kx = 240.0 if me.x < 488.0 else -240.0
+        if me.x < FLOOR_X_MIN + 95.0:
+            kx = abs(kx) + 180.0
+        elif me.x > FLOOR_X_MAX - 95.0:
+            kx = -abs(kx) - 180.0
+        if abs(ky) < 25.0:
+            ky = 80.0 if me.y < 380.0 else -80.0
+        if me.y < FLOOR_Y_MIN + 40.0:
+            ky = abs(ky) + 45.0
+        elif me.y > FLOOR_Y_MAX - 40.0:
+            ky = -abs(ky) - 45.0
+        dist_e = math.hypot(ne_here.x - me.x, ne_here.y - me.y)
+        m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(kx, ky, dist_e < 200.0, m_mask)
+        return True, m_t, dx_t, dy_t
+
+    # Tactic 2: Chase Fleeing Critical Enemy B (<30% HP) past Healthy Bodyblocker A (>55% HP), up to 2 hops away (2v2 only)
+    if (not env.is_1v1_episode) and me.hp > 0.45 * me.max_hp and len(enemies) >= 2:
         crit_es = [e for e in enemies if e.hp < 0.30 * e.max_hp]
         healthy_here = [e for e in same_room_enemies if e.hp > 0.55 * e.max_hp]
         if crit_es and healthy_here:
@@ -162,16 +240,16 @@ def compute_jumpstart_move_target(
                 dx_px, dy_px = eb.x - me.x, eb.y - me.y
                 dist_px = math.hypot(dx_px, dy_px)
                 if dist_px > 160.0:
-                    m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, True, m_mask)
+                    m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 180.0, m_mask)
                     return True, m_t, dx_t, dy_t
-            elif hops_b == 1:
+            elif 1 <= hops_b <= 2:
                 chase_door = env._best_door_to_goal(me, eb.cell)
                 if chase_door is not None:
                     ddx, ddy = env._door_rel_vec(me, chase_door)
                     dx_px, dy_px = ddx * FLOOR_WIDTH, ddy * FLOOR_HEIGHT
                     dist_px = math.hypot(dx_px, dy_px)
                     if dist_px > 1.0:
-                        m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 110.0, m_mask)
+                        m_t, dx_t, dy_t = _quantize_vec_to_cartesian_bins(dx_px, dy_px, dist_px > 150.0, m_mask)
                         return True, m_t, dx_t, dy_t
 
     return False, 0, ZERO_DX_IDX, ZERO_DY_IDX
@@ -1865,8 +1943,24 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 if in_critic_warmup:
                     for p_a in actor_params:
                         p_a.grad = None
+                use_col_boost = (not in_critic_warmup) and (args.new_sensor_lr_mult > 1.0)
+                if use_col_boost:
+                    with torch.no_grad():
+                        prev_self_new = policy.self_encoder[0].weight[:, 50:].clone()
+                        prev_ent_new = policy.entity_encoder[0].weight[:, 36:].clone()
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.5)
                 optimizer.step()
+                if use_col_boost:
+                    # v6.3 True Adam effective LR boost ONLY on new v6/v6.3 sensor columns (self[50:57], ent[36:38]):
+                    # Adam normalizes raw grad scaling out, so scaling the post-step delta yields an exact mult*LR!
+                    extra = float(args.new_sensor_lr_mult) - 1.0
+                    with torch.no_grad():
+                        w_s = policy.self_encoder[0].weight
+                        if w_s.shape[1] > 50:
+                            w_s[:, 50:].add_(w_s[:, 50:] - prev_self_new, alpha=extra)
+                        w_e = policy.entity_encoder[0].weight
+                        if w_e.shape[1] > 36:
+                            w_e[:, 36:].add_(w_e[:, 36:] - prev_ent_new, alpha=extra)
 
                 approx_kl_val = approx_kl
                 pg_loss_val = pg_loss.item()
@@ -1933,6 +2027,10 @@ def train_mappo_2v2(args: argparse.Namespace) -> None:
                 flush=True,
             )
             torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, latest_ckpt_path)
+            if upd in (250, 350):
+                snap_path = out_dir / f"bludrut_mappo_2v2_u{upd}.pt"
+                torch.save({"model": policy.state_dict(), "update": upd, "eval": ev}, snap_path)
+                print(f"  [📸 SNAPSHOT] Saved {snap_path}", flush=True)
             door_ok = (not doors_active) or ((ev["door_align"] >= 0.45) and (ev.get("timeout_rate", 0.0) <= 0.10)) or (best_score < -0.5)
             if door_ok and score >= best_score:
                 best_score = score
@@ -1975,6 +2073,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--colosseum-mix", type=float, default=0.0)
     p.add_argument("--bc-coef", type=float, default=0.0)
     p.add_argument("--bc-anneal-end", type=int, default=0)
+    p.add_argument("--new-sensor-lr-mult", type=float, default=1.0)
     p.add_argument("--reset-door-weights", action="store_true")
     p.add_argument("--soften-move-heads", type=float, default=1.0)
     p.add_argument("--soften-combat-head", type=float, default=1.0)

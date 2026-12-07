@@ -194,16 +194,31 @@ function triggerMovement(
     return false;
   }
 
-  // 1. Sprint Commitment Lock (450ms):
-  // Jangan memutus tween sprint (speed=24) yang baru saja dimulai agar tidak desync.
-  if (
-    !forceBypassDoorGuard &&
+  // 1. Active Sprint Tween Protection:
+  // Saat sprint (speed=24) sedang berlangsung di Flash, jangan timpa dengan paket walk speed=8
+  // selama avatar masih bergerak searah (cosSim > 0.35) menuju target sprint — mencegah bug
+  // sprint terpotong di tengah jalan (450ms < 875ms durasi dash 420px).
+  const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
+  const inActiveSprintTween =
+    lastSentWalkSpeed === AQW_SPRINT_WALK_SPEED &&
     isMoving &&
     currentCell === lastSentWalkCell &&
-    now - lastSprintTime < 450 &&
-    targetDist < 200
-  ) {
-    return false;
+    remOld > 35 &&
+    now - lastSprintTime < 1200;
+
+  if (!forceBypassDoorGuard && inActiveSprintTween) {
+    let cosSim = 1.0;
+    if (distFromSelf > 20) {
+      cosSim =
+        ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /
+        (distFromSelf * remOld);
+    }
+    if (cosSim > 0.35) {
+      return false;
+    }
+    if (cosSim >= 0.0 && now - lastSprintTime < 350) {
+      return false;
+    }
   }
 
   // 2. Penegakan SP Sprint Server-Safe (cegah Desync Cause #3: client speed=24 vs server speed=8)
@@ -231,7 +246,6 @@ function triggerMovement(
   const straightThrottleMs = enemyInSameRoom ? 200 : 450;
   const turnThrottleMs = enemyInSameRoom ? 110 : 220;
   if (!forceBypassDoorGuard && sameSpeed && isMoving && currentCell === lastSentWalkCell) {
-    const remOld = Math.hypot(lastSentWalkX - self.x, lastSentWalkY - self.y);
     if (remOld > 60 && distFromSelf > 20) {
       const cosSim =
         ((intX - self.x) * (lastSentWalkX - self.x) + (intY - self.y) * (lastSentWalkY - self.y)) /

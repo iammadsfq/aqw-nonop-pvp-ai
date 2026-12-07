@@ -609,7 +609,7 @@
           "tgt": "h", "fx": "w", "damage": 0.5, "dsrc": "APSP2",
           "range": 301, "mp": 25, "cd": 12000,
           "aura": "Shadowblade", "dur": 6,
-          "effects": {"thi": -0.5}
+          "effects": {"thi": -1.0}
         },
         {
           "id": 130, "ref": "a3", "nam": "Shadowburn", "typ": "pm",
@@ -889,7 +889,7 @@
       "duration": 6,
       "type": "s",
       "effects": {
-        "thi": -0.5
+        "thi": -1.0
       }
     },
     "Shadowburn": {

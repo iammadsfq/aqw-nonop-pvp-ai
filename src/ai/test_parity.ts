@@ -26,6 +26,7 @@ class MockTracker {
             manaCostMult: 1.0,
             critRate: 0.2285,
             dodgeRate: 0.2029,
+            hitRate: 0.1035,
             haste: 0.1054,
         };
 
@@ -58,6 +59,7 @@ class MockTracker {
             className: "Battle Warrior",
             roleCategory: 0,
             thinAirStacks: 0,
+            searingHeatStacks: 0,
             respawnTimer: 0.0,
             timeSinceLastAction: 0.0,
             lastSeenTs: Date.now(),
@@ -92,6 +94,7 @@ class MockTracker {
             className: "Battle Warrior",
             roleCategory: 0,
             thinAirStacks: 0,
+            searingHeatStacks: 0,
             respawnTimer: 0.0,
             timeSinceLastAction: 0.0,
             lastSeenTs: Date.now(),

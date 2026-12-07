@@ -1,5 +1,5 @@
 // src/ai/build_entity_obs_2v2.ts
-// 1:1 parity with sim/bludrut_team_env.py v6.2 (SELF_OBS_DIM=52, ENT_OBS_DIM=38, 3 slots = 166 dims for Unified 1v1+2v2).
+// 1:1 parity with sim/bludrut_team_env.py v6.3 (SELF_OBS_DIM=57, ENT_OBS_DIM=38, 3 slots = 171 dims for Unified 1v1+2v2).
 import { EntityTracker, TrackedEntity } from "../state/entity_tracker";
 import {
   SCREEN_INDICES,
@@ -12,10 +12,10 @@ import {
   type DoorTriggerArea,
 } from "../config/constants";
 
-export const TEAM_SELF_OBS_DIM = 52;
+export const TEAM_SELF_OBS_DIM = 57;
 export const TEAM_ENT_OBS_DIM = 38;
 export const TEAM_NUM_SLOTS_2V2 = 3; // [Ally0, Enemy0, Enemy1]
-export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 166
+export const TEAM_TOTAL_OBS_DIM_2V2 = TEAM_SELF_OBS_DIM + TEAM_NUM_SLOTS_2V2 * TEAM_ENT_OBS_DIM; // 171
 
 const FLOOR_WIDTH = 895.0;
 const FLOOR_HEIGHT = 245.0;
@@ -346,14 +346,31 @@ export function buildTeamEntityObservation2v2(
   const aliveDiff = Math.min(1.0, Math.max(-1.0, (myAliveCnt - oppAliveCnt) / 2.0));
 
   const canEnterSz = tracker.getCanEnterSz();
+  const mySide = self.pvpTeam === 1 ? "1" : "0";
   const mySz = self.pvpTeam === 1 ? "Enter1" : "Enter0";
+  const myCellLower = myCell.toLowerCase();
+  const onOwnRetreatLane =
+    myCellLower === `morale${mySide}a` ||
+    myCellLower === `morale${mySide}b` ||
+    myCellLower === `morale${mySide}c`;
+  const onDeepRetreatLane =
+    myCellLower === `morale${mySide}b` ||
+    myCellLower === `morale${mySide}c`;
   const hpFracSelf = Math.min(1.0, Math.max(0.0, self.hp_norm));
   let szDx = 0.0;
   let szDy = 0.0;
   let szHops = 0.0;
-  if (canEnterSz && myCell.toLowerCase() !== mySz.toLowerCase()) {
+  if (canEnterSz && myCellLower !== mySz.toLowerCase()) {
     const hpGate = Math.min(1.0, Math.max(0.0, (0.65 - hpFracSelf) / 0.40));
-    const szGate = Math.max(hpGate, aliveDiff < 0.0 ? 0.85 : 0.0);
+    let szGate = Math.max(hpGate, aliveDiff < 0.0 ? 0.85 : 0.0);
+    // v6.3 Hysteresis (1:1 Python): keep szGate strong on own retreat lane (Morale*A/B/C) while HP < 80%
+    if (onOwnRetreatLane && hpFracSelf < 0.80) {
+      const hystGate = Math.min(1.0, Math.max(0.0, (0.82 - hpFracSelf) / 0.35));
+      szGate = Math.max(szGate, hystGate);
+      if (onDeepRetreatLane && hpFracSelf < 0.78) {
+        szGate = Math.max(szGate, 0.75);
+      }
+    }
     if (szGate > 0.0) {
       const szDoor = bestDoorToGoal(myCell, self.pvpTeam, mySz);
       const [rawSzDx, rawSzDy] = szDoor ? doorRelVec(myCell, myX, myY, szDoor, true) : [0.0, 0.0];
@@ -375,6 +392,29 @@ export function buildTeamEntityObservation2v2(
   const [pileupAttackersNorm, recentDmgTakenFrac] = tracker.getSelfPileupMetrics(self.maxHp > 0 ? self.maxHp : 8455);
   obs[50] = pileupAttackersNorm;
   obs[51] = recentDmgTakenFrac;
+
+  // v6.3 Full Self Combat-Status Sensors [52..56] (1:1 with sim/bludrut_team_env.py)
+  const selfHitRate = self.stats.hitRate ?? 0.10;
+  const selfHitChance = Math.min(1.0, Math.max(0.0, 0.90 + selfHitRate));
+  const sbAura = self.activeAuras.get("shadowblade");
+  const selfShadowbladeRem =
+    sbAura && sbAura.durationRem > 0.0
+      ? Math.min(1.0, Math.max(0.0, sbAura.durationRem / 6.0))
+      : 0.0;
+  const selfDodgeRate = Math.min(0.86, Math.max(0.0, self.stats.dodgeRate ?? 0.22));
+  let selfHasDot = 0.0;
+  for (const aura of self.activeAuras.values()) {
+    if (aura.durationRem > 0.0 && (aura.isDot || aura.name === "crescendo")) {
+      selfHasDot = 1.0;
+      break;
+    }
+  }
+  const selfHasteNorm = Math.min(1.0, Math.max(0.0, (self.stats.haste ?? 0.13) / 0.50));
+  obs[52] = selfHitChance;
+  obs[53] = selfShadowbladeRem;
+  obs[54] = selfDodgeRate;
+  obs[55] = selfHasDot;
+  obs[56] = selfHasteNorm;
 
   // Entity Slots: 0=Ally0, 1=Enemy0, 2=Enemy1 (38 dims each)
   for (let si = 0; si < TEAM_NUM_SLOTS_2V2; si++) {

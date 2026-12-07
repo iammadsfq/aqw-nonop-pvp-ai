@@ -6,8 +6,9 @@ export interface CanonicalStats {
   outDmgMult: number;    // Multiplier damage keluar (>1.0 buff/boost, <1.0 debuff)
   manaCostMult: number;  // Multiplier konsumsi mana (1.0 = normal)
   critRate: number;      // Peluang crit
-  dodgeRate: number;     // Peluang dodge
-  haste: number;         // Cooldown reduction
+  dodgeRate: number;     // Peluang dodge ($tdo)
+  hitRate: number;       // Bonus hit chance di atas 0.90 base ($thi)
+  haste: number;         // Cooldown reduction ($tha)
 }
 
 export interface ActiveAura {
@@ -16,9 +17,12 @@ export interface ActiveAura {
   durationRem: number;
   inDmgDelta?: number;
   outDmgDelta?: number;
+  hitDelta?: number;
+  hasteDelta?: number;
   sourceName?: string;
   isBuffOrHot?: boolean;
   isDebuff?: boolean;
+  isDot?: boolean;
 }
 
 export interface TrackedEntity {
@@ -49,7 +53,8 @@ export interface TrackedEntity {
   tauntSourceName: string; // Deprecated (Taunt has no effect in AQW PvP)
   className: string;
   roleCategory: number;  // 0 = DPS/Warrior, 1 = Healer, 2 = Bard/Support
-  thinAirStacks: number; // Classic Ninja Thin Air stacks (0..6, +0.05 dodge per stack)
+  thinAirStacks: number; // Classic Ninja Thin Air stacks (0..6, +0.05 dodge & +0.05 haste per stack)
+  searingHeatStacks: number; // Classic Dragonlord Searing Heat stacks (0..4, -0.05 hit & -0.05 haste per stack)
   respawnTimer: number;  // Remaining respawn countdown in seconds (10s on death -> 0s on respawn)
   timeSinceLastAction: number;
   lastSeenTs: number;
@@ -59,30 +64,33 @@ interface AuraMeta {
   cat?: string;
   inDmgDelta?: number;   // Additive delta to $cai (verified: Warrior 0.9 + On Guard -0.50 = 0.40)
   outDmgDelta?: number;  // Additive delta to $cao (verified: Bard 1.0 + Drums +0.20 = 1.20)
+  hitDelta?: number;     // Additive delta to $thi (verified: Shadowblade -1.0, Searing Heat -0.05/stack)
+  hasteDelta?: number;   // Additive delta to $tha (verified: Drums +0.10, Dissonance -0.15, Searing Heat -0.05/stack)
   isBuffOrHot?: boolean;
   isDebuff?: boolean;
+  isDot?: boolean;
 }
 
 const STATIC_AURA_CATALOG: Record<string, AuraMeta> = {
   "on guard": { inDmgDelta: -0.50, isBuffOrHot: true },
-  "prepared strike": { outDmgDelta: 0.15, isBuffOrHot: true },
+  "prepared strike": { isBuffOrHot: true },
   "inhibition": { outDmgDelta: -0.30, isDebuff: true },
   "off balance": { cat: "stun", isDebuff: true },
   "imbalance": { cat: "stun", isDebuff: true },
-  "shadowblade": { isDebuff: true },
+  "shadowblade": { hitDelta: -1.0, isDebuff: true },
   "shadowburn": { cat: "stun", isDebuff: true },
   "thin air": { isBuffOrHot: true },
   "safeguard": { isBuffOrHot: true },
   "crushed": { outDmgDelta: -0.15, inDmgDelta: 0.10, isDebuff: true },
   "focus": { isDebuff: true },
-  "searing heat": { isDebuff: true },
+  "searing heat": { hitDelta: -0.05, hasteDelta: -0.05, isDebuff: true },
   "cursed blood": { inDmgDelta: 0.12, isDebuff: true },
-  "drums of war": { outDmgDelta: 0.20, isBuffOrHot: true },
+  "drums of war": { outDmgDelta: 0.20, hasteDelta: 0.10, isBuffOrHot: true },
   "healing reel": { isBuffOrHot: true },
   "radiance": { isBuffOrHot: true },
   "clear mind": { isBuffOrHot: true },
-  "crescendo": { isDebuff: true },
-  "dissonance": { outDmgDelta: -0.15, isDebuff: true },
+  "crescendo": { isDot: true, isDebuff: true },
+  "dissonance": { outDmgDelta: -0.15, hasteDelta: -0.15, isDebuff: true },
 };
 
 export class EntityTracker {
@@ -108,10 +116,14 @@ export class EntityTracker {
     manaCostMult: 1.0,
     critRate: 0.20,
     dodgeRate: 0.20,
+    hitRate: 0.10,
     haste: 0.10,
   };
   private selfBaseInDmgMult: number = 1.0;
   private selfBaseOutDmgMult: number = 1.0;
+  private selfBaseDodgeRate: number = 0.2253;
+  private selfBaseHitRate: number = 0.1035;
+  private selfBaseHaste: number = 0.1327;
   private hasSelfStuStats: boolean = false;
   // v5 Non-OP Round Lifecycle & Safezone Reset Lock (1:1 with sim/bludrut_team_env.py)
   private selfCanEnterSz: boolean = false;
@@ -357,8 +369,18 @@ export class EntityTracker {
     }
     if (typeof s["$cmc"] === "number") this.selfLocalStats.manaCostMult = s["$cmc"];
     if (typeof s["$tcr"] === "number") this.selfLocalStats.critRate = s["$tcr"];
-    if (typeof s["$tdo"] === "number") this.selfLocalStats.dodgeRate = s["$tdo"];
-    if (typeof s["$tha"] === "number") this.selfLocalStats.haste = s["$tha"];
+    if (typeof s["$tdo"] === "number") {
+      this.selfLocalStats.dodgeRate = s["$tdo"];
+      if (isFullSnapshot) this.selfBaseDodgeRate = s["$tdo"];
+    }
+    if (typeof s["$thi"] === "number") {
+      this.selfLocalStats.hitRate = s["$thi"];
+      if (isFullSnapshot) this.selfBaseHitRate = s["$thi"];
+    }
+    if (typeof s["$tha"] === "number") {
+      this.selfLocalStats.haste = s["$tha"];
+      if (isFullSnapshot) this.selfBaseHaste = s["$tha"];
+    }
 
     const selfEnt = this.entities.get(this.myUsername);
     if (selfEnt) {
@@ -367,6 +389,7 @@ export class EntityTracker {
       selfEnt.stats.manaCostMult = this.selfLocalStats.manaCostMult;
       selfEnt.stats.critRate = this.selfLocalStats.critRate;
       selfEnt.stats.dodgeRate = this.selfLocalStats.dodgeRate;
+      selfEnt.stats.hitRate = this.selfLocalStats.hitRate;
       selfEnt.stats.haste = this.selfLocalStats.haste;
     }
   }
@@ -416,6 +439,7 @@ export class EntityTracker {
           ent.isStunned = false;
           ent.tauntSourceName = "";
           ent.thinAirStacks = 0;
+          ent.searingHeatStacks = 0;
           ent.activeAuras.clear();
           this.recalculateAuras(ent);
         }
@@ -512,19 +536,24 @@ export class EntityTracker {
         if (isRemove) {
           ent.activeAuras.delete(nam);
           if (nam === "thin air") ent.thinAirStacks = 0;
+          if (nam === "searing heat") ent.searingHeatStacks = 0;
         } else {
           const meta = STATIC_AURA_CATALOG[nam];
           const cat = String(a.cat ?? meta?.cat ?? "").toLowerCase();
           const dur = typeof a.dur === "number" ? a.dur : 4.0;
-          let outDelta: number | undefined = meta?.outDmgDelta;
+          const outDelta: number | undefined = meta?.outDmgDelta;
           if (nam === "safeguard" && typeof a.val === "number") {
             ent.shieldHp = Math.max(ent.shieldHp, a.val);
-          } else if (typeof a.val === "number" && nam === "prepared strike" && a.val > 1.0) {
-            outDelta = a.val - 1.0;
           } else if (nam === "thin air" && !ent.activeAuras.has("thin air")) {
             ent.thinAirStacks = 1;
+          } else if (nam === "searing heat") {
+            ent.searingHeatStacks = ent.activeAuras.has("searing heat")
+              ? Math.min(4, ent.searingHeatStacks + 1)
+              : 1;
           }
           const inDelta = meta?.inDmgDelta;
+          const hitDelta = meta?.hitDelta;
+          const hasteDelta = meta?.hasteDelta;
           const srcName = this.resolveTargetName(String(aEntry.cInf ?? "")) ?? undefined;
 
           ent.activeAuras.set(nam, {
@@ -533,9 +562,12 @@ export class EntityTracker {
             durationRem: dur,
             outDmgDelta: outDelta,
             inDmgDelta: inDelta,
+            hitDelta,
+            hasteDelta,
             sourceName: srcName,
             isBuffOrHot: meta?.isBuffOrHot,
             isDebuff: meta?.isDebuff,
+            isDot: meta?.isDot,
           });
         }
       }
@@ -683,15 +715,21 @@ export class EntityTracker {
     }
   }
 
-  private getClassBaseMults(className: string): { baseIn: number; baseOut: number; baseDodge: number } {
+  private getClassBaseMults(className: string): {
+    baseIn: number;
+    baseOut: number;
+    baseDodge: number;
+    baseHit: number;
+    baseHaste: number;
+  } {
     const c = (className || "").toLowerCase();
-    if (c.includes("warrior")) return { baseIn: 0.9, baseOut: 1.1, baseDodge: 0.2253 };
-    if (c.includes("dragonlord")) return { baseIn: 0.9, baseOut: 1.15, baseDodge: 0.2447 };
-    if (c.includes("healer")) return { baseIn: 0.9, baseOut: 1.0, baseDodge: 0.1754 };
-    if (c.includes("bard")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.205 };
-    if (c.includes("ninja")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.4136 };
-    if (c.includes("defender")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2251 };
-    return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2253 };
+    if (c.includes("warrior")) return { baseIn: 0.9, baseOut: 1.1, baseDodge: 0.2253, baseHit: 0.1035, baseHaste: 0.1327 };
+    if (c.includes("dragonlord")) return { baseIn: 0.9, baseOut: 1.15, baseDodge: 0.2447, baseHit: 0.1266, baseHaste: 0.2375 };
+    if (c.includes("healer")) return { baseIn: 0.9, baseOut: 1.0, baseDodge: 0.1754, baseHit: 0.10, baseHaste: 0.3718 };
+    if (c.includes("bard")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.205, baseHit: 0.0947, baseHaste: 0.3709 };
+    if (c.includes("ninja")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.4136, baseHit: 0.1983, baseHaste: 0.2188 };
+    if (c.includes("defender")) return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2251, baseHit: 0.1034, baseHaste: 0.1326 };
+    return { baseIn: 1.0, baseOut: 1.0, baseDodge: 0.2253, baseHit: 0.1035, baseHaste: 0.1327 };
   }
 
   private applyAliveTransition(ent: TrackedEntity, wasAlive: boolean, nextAlive: boolean): void {
@@ -699,6 +737,7 @@ export class EntityTracker {
     if (wasAlive && !nextAlive) {
       ent.respawnTimer = 10.0;
       ent.thinAirStacks = 0;
+      ent.searingHeatStacks = 0;
       this.roundActive = false;
       if (this.myUsername && ent.username === this.myUsername) {
         this.selfCanEnterSz = false;
@@ -719,20 +758,9 @@ export class EntityTracker {
     const clsBase = this.getClassBaseMults(ent.className);
     const baseIn = isSelf && this.hasSelfStuStats ? this.selfBaseInDmgMult : clsBase.baseIn;
     const baseOut = isSelf && this.hasSelfStuStats ? this.selfBaseOutDmgMult : clsBase.baseOut;
-
-    let sumInDelta = 0.0;
-    let sumOutDelta = 0.0;
-    let isStunned = false;
-    let maxCc = 0.0;
-
-    for (const aura of ent.activeAuras.values()) {
-      if (aura.cat === "stun") {
-        isStunned = true;
-        maxCc = Math.max(maxCc, aura.durationRem);
-      }
-      if (aura.outDmgDelta !== undefined) sumOutDelta += aura.outDmgDelta;
-      if (aura.inDmgDelta !== undefined) sumInDelta += aura.inDmgDelta;
-    }
+    const baseDodge = isSelf && this.hasSelfStuStats ? this.selfBaseDodgeRate : clsBase.baseDodge;
+    const baseHit = isSelf && this.hasSelfStuStats ? this.selfBaseHitRate : clsBase.baseHit;
+    const baseHaste = isSelf && this.hasSelfStuStats ? this.selfBaseHaste : clsBase.baseHaste;
 
     if (!ent.activeAuras.has("safeguard")) {
       ent.shieldHp = 0;
@@ -742,12 +770,43 @@ export class EntityTracker {
     } else if (ent.thinAirStacks <= 0) {
       ent.thinAirStacks = 1;
     }
+    if (!ent.activeAuras.has("searing heat")) {
+      ent.searingHeatStacks = 0;
+    } else if (ent.searingHeatStacks <= 0) {
+      ent.searingHeatStacks = 1;
+    }
+
+    let sumInDelta = 0.0;
+    let sumOutDelta = 0.0;
+    let sumHitDelta = 0.0;
+    let sumHasteDelta = 0.0;
+    let isStunned = false;
+    let maxCc = 0.0;
+
+    for (const aura of ent.activeAuras.values()) {
+      const stackMult = aura.name === "searing heat" ? Math.max(1, ent.searingHeatStacks) : 1;
+      if (aura.cat === "stun") {
+        isStunned = true;
+        maxCc = Math.max(maxCc, aura.durationRem);
+      }
+      if (aura.outDmgDelta !== undefined) sumOutDelta += aura.outDmgDelta * stackMult;
+      if (aura.inDmgDelta !== undefined) sumInDelta += aura.inDmgDelta * stackMult;
+      if (aura.hitDelta !== undefined) sumHitDelta += aura.hitDelta * stackMult;
+      if (aura.hasteDelta !== undefined) sumHasteDelta += aura.hasteDelta * stackMult;
+    }
 
     // Additive stacking verified against server `stu` packets (e.g. Warrior 0.9 + On Guard -0.50 = 0.40)
     ent.stats.outDmgMult = Math.max(0.1, baseOut + sumOutDelta);
     ent.stats.inDmgMult = Math.max(0.1, baseIn + sumInDelta);
-    if (!isSelf || !this.hasSelfStuStats) {
-      ent.stats.dodgeRate = Math.min(0.86, Math.max(0.0, clsBase.baseDodge + 0.05 * ent.thinAirStacks));
+    ent.stats.dodgeRate = Math.min(0.86, Math.max(0.0, baseDodge + 0.05 * ent.thinAirStacks));
+    ent.stats.hitRate = baseHit + sumHitDelta;
+    ent.stats.haste = Math.min(0.50, Math.max(0.0, baseHaste + sumHasteDelta + 0.05 * ent.thinAirStacks));
+    if (isSelf) {
+      this.selfLocalStats.inDmgMult = ent.stats.inDmgMult;
+      this.selfLocalStats.outDmgMult = ent.stats.outDmgMult;
+      this.selfLocalStats.dodgeRate = ent.stats.dodgeRate;
+      this.selfLocalStats.hitRate = ent.stats.hitRate;
+      this.selfLocalStats.haste = ent.stats.haste;
     }
     ent.isStunned = isStunned;
     ent.hardCcRem = maxCc;
@@ -784,6 +843,7 @@ export class EntityTracker {
           manaCostMult: 1.0,
           critRate: 0.20,
           dodgeRate: 0.20,
+          hitRate: 0.10,
           haste: 0.10,
         },
         activeAuras: new Map(),
@@ -793,6 +853,7 @@ export class EntityTracker {
         className: "",
         roleCategory: 0,
         thinAirStacks: 0,
+        searingHeatStacks: 0,
         respawnTimer: 0.0,
         timeSinceLastAction: 0.0,
         lastSeenTs: Date.now(),
@@ -951,10 +1012,13 @@ export class EntityTracker {
 
     for (const [uName, ent] of this.entities.entries()) {
       if (uName === this.myUsername) {
-        ent.stats.manaCostMult = this.selfLocalStats.manaCostMult;
-        ent.stats.critRate = this.selfLocalStats.critRate;
-        ent.stats.dodgeRate = this.selfLocalStats.dodgeRate;
-        ent.stats.haste = this.selfLocalStats.haste;
+        if (this.hasSelfStuStats) {
+          ent.stats.manaCostMult = this.selfLocalStats.manaCostMult;
+          ent.stats.critRate = this.selfLocalStats.critRate;
+          ent.stats.dodgeRate = this.selfLocalStats.dodgeRate;
+          ent.stats.hitRate = this.selfLocalStats.hitRate;
+          ent.stats.haste = this.selfLocalStats.haste;
+        }
 
         const prevSelfCell = (ent.prevCell || "").toLowerCase();
         const curSelfCell = (bot.player.cell || "").toLowerCase();
@@ -997,6 +1061,7 @@ export class EntityTracker {
         if (aura.durationRem <= 0) {
           ent.activeAuras.delete(nam);
           if (nam === "thin air") ent.thinAirStacks = 0;
+          if (nam === "searing heat") ent.searingHeatStacks = 0;
           auraChanged = true;
         }
       }
