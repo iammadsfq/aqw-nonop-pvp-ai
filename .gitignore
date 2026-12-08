@@ -8,15 +8,13 @@
 *.zip
 *.dll
 *.bak
-*.pt
-*.pth
-*.onnx
+*.swf
+*.abc
 
 kaggle/out*/
 kaggle/output/
 policy_weights.json
 src/ai/policy_weights.json
-!src/ai/trained_policy_weights.ts
 
 # Environment variables & secrets (account credentials, API tokens)
 .env
@@ -37,7 +35,7 @@ node_modules/
 dist/
 *.tsbuildinfo
 
-# Python / RL Simulator
+# Python / RL Simulator & Training Checkpoints
 __pycache__/
 *.py[cod]
 .venv/
@@ -45,7 +43,8 @@ venv/
 checkpoints/
 wandb/
 runs/
-sim/weights/*/
+sim/weights/
+sim/.kaggle_stage_2v2/
 *.onnx
 *.pt
 *.pth

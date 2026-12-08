@@ -125,7 +125,7 @@ GUI_MODE="${CLI_GUI:-${GUI_MODE:-blue1}}"
 WAIT_PLAYERS="${CLI_WAIT:-${WAIT_PLAYERS:-4}}"
 TELEMETRY="${CLI_TELEMETRY:-${TELEMETRY:-0}}"
 SCRIPT_PATH="${CLI_SCRIPT:-$SCRIPT_PATH}"
-TURU_API_TOKEN="${TURU_API_TOKEN:-aqw_pvp_secret_token_12345}"
+TURU_API_TOKEN="${TURU_API_TOKEN:-change_this_to_a_16_char_minimum_secret}"
 
 if [[ ! -f "$SCRIPT_PATH" ]]; then
   echo "[ERROR] Script tidak ditemukan: $SCRIPT_PATH" >&2

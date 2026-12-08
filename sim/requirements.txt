@@ -1,0 +1,6 @@
+# Core offline simulator & MAPPO training dependencies
+numpy>=1.24.0
+torch>=2.1.0
+
+# Optional: Kaggle GPU offload via scripts/train-2v2.sh
+# kaggle>=1.6.0

@@ -589,6 +589,13 @@ export default async function main(): Promise<void> {
       (rawArgs.includes("--red") || rawArgs.includes("red") ? "red" : undefined) ??
       (rawArgs.includes("--blue") || rawArgs.includes("blue") ? "blue" : undefined) ??
       (typeof process !== "undefined" && process.env?.AQW_TEAM ? process.env.AQW_TEAM.toLowerCase() : undefined);
+    const rawRoomArg =
+      rawArgs.find((a) => a.startsWith("--room="))?.split("=")[1]?.trim() ??
+      (typeof process !== "undefined" && process.env?.AQW_ROOM ? process.env.AQW_ROOM.trim() : undefined) ??
+      "bludrutbrawl-99999";
+    const targetRoom = rawRoomArg.toLowerCase().startsWith("bludrutbrawl")
+      ? rawRoomArg
+      : `bludrutbrawl-${rawRoomArg}`;
 
     let isRedTeam = teamArg === "red";
     let safezoneCell = isRedTeam ? "Enter1" : "Enter0";
@@ -600,7 +607,7 @@ export default async function main(): Promise<void> {
       safezoneCell,
     });
 
-    bot.log(`[Pure RL AI] Menginisialisasi match 1v1 Bludrut Brawl untuk Tim ${isRedTeam ? "RED" : "BLUE"}...`);
+    bot.log(`[Pure RL AI] Menginisialisasi match 1v1 Bludrut Brawl (${targetRoom}) untuk Tim ${isRedTeam ? "RED" : "BLUE"}...`);
 
     while (!bot.player.loggedIn || !bot.player.loaded) {
       bot.sleep(500);
@@ -611,15 +618,15 @@ export default async function main(): Promise<void> {
     bot.options.aggroMonsters = false;
     bot.options.aggroAllMonsters = false;
     bot.options.attackWithoutTarget = false;
-    // 2. Muat Unified Pure RL Reactive PvP v3 Weights (berbagi otak dengan 2v2, support semua 5 class Non-OP)
+    // 2. Muat Unified Pure RL Reactive PvP v6.3 Weights (berbagi otak dengan 2v2, support semua 5 class Non-OP)
     loadTeamWeights();
     // 3. Inisialisasi Telemetry Observer (EntityTracker)
     const tracker = new EntityTracker();
     // 4. Join arena jika belum di dalam
     if (bot.map.name.toLowerCase() !== "bludrutbrawl") {
       const joinCell = isRedTeam ? "Enter1" : "Enter0";
-      bot.log(`[Pure RL AI] Bergabung ke room arena (${joinCell})...`);
-      bot.map.join("bludrutbrawl-99999", joinCell, "Spawn");
+      bot.log(`[Pure RL AI] Bergabung ke ${targetRoom} (${joinCell})...`);
+      bot.map.join(targetRoom, joinCell, "Spawn");
       bot.wait.forMapLoad("bludrutbrawl", 30);
       bot.sleep(1000);
     }

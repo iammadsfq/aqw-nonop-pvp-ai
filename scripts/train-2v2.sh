@@ -15,7 +15,7 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-KERNEL_SLUG="iammadsfq/aqw-pvp-training"
+KERNEL_SLUG="${KAGGLE_KERNEL_SLUG:-iammadsfq/aqw-pvp-training}"
 STAGE_DIR="sim/.kaggle_stage_2v2"
 
 STAGE=1
@@ -75,6 +75,7 @@ while [[ $# -gt 0 ]]; do
     --eval-eps) EVAL_EPS="$2"; shift 2 ;;
     --seed) SEED="$2"; shift 2 ;;
     --out-name) OUTPUT_NAME="$2"; shift 2 ;;
+    --kernel) KERNEL_SLUG="$2"; shift 2 ;;
     --warmstart) WARMSTART_FILE="$2"; shift 2 ;;
     --league-anchor) LEAGUE_ANCHOR_FILE="$2"; shift 2 ;;
     --league-anchor-prob) LEAGUE_ANCHOR_PROB="$2"; shift 2 ;;

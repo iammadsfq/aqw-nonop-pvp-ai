@@ -13,6 +13,5 @@
       "turu": ["./src/sdk/turu.ts"]
     }
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["src/tools/**"]
+  "include": ["src/**/*.ts"]
 }
